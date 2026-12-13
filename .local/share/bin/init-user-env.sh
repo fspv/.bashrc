@@ -6,7 +6,6 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 DOTFILES_DIR="$(cd "${SCRIPT_DIR}/../../.." && pwd)"
 
 chmod 700 "${DOTFILES_DIR}/.ssh"
-chmod 700 "${DOTFILES_DIR}/.cache"
 chmod 700 "${DOTFILES_DIR}/.local"
 
 if [[ "$(uname)" == "Linux" ]] && ! test -f /.dockerenv; then
