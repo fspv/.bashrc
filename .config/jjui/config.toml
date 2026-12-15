@@ -16,7 +16,7 @@ width_increment_percentage = 5.0
 [[actions]]
 name = "fetch-and-rebase"
 lua = '''
-jj_async("rebase", "-b", "@", "--skip-emptied", "-o", "main")
+jj_async("rebase", "-b", context.commit_id(), "--skip-emptied", "-o", "main")
 revisions.refresh()
 '''
 
@@ -25,6 +25,32 @@ action = "fetch-and-rebase"
 key = "F"
 scope = "revisions"
 desc = "fetch tracked + rebase onto main"
+
+[[actions]]
+name = "workspace-update-stale"
+lua = '''
+jj_async("workspace", "update-stale")
+revisions.refresh()
+'''
+
+[[bindings]]
+action = "workspace-update-stale"
+seq = ["w", "u"]
+scope = "revisions"
+desc = "jj workspace update-stale"
+
+[[actions]]
+name = "forget-workspace"
+lua = '''
+jj_async("workspace", "forget")
+revisions.refresh()
+'''
+
+[[bindings]]
+action = "forget-workspace"
+seq = ["w", "f"]
+scope = "revisions"
+desc = "jj workspace forget (current workspace)"
 
 [[actions]]
 name = "pr-stack"
