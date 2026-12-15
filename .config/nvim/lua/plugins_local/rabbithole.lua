@@ -173,17 +173,17 @@ function ResizeWindows(prev_win_id, cur_win_id)
   for _, win_id in ipairs(windows_to_resize) do
     if win_id ~= prev_win_id and win_id ~= cur_win_id then
       if vim.api.nvim_win_is_valid(win_id) then
-        vim.api.nvim_win_set_width(win_id, 1)
+        vim.api.nvim_win_resize(win_id, 1, -1)
       end
     end
   end
 
   -- Maximise the prevoious and the current window
   if vim.api.nvim_win_is_valid(prev_win_id) then
-    vim.api.nvim_win_set_width(prev_win_id, half_width)
+    vim.api.nvim_win_resize(prev_win_id, half_width, -1)
   end
   if vim.api.nvim_win_is_valid(cur_win_id) then
-    vim.api.nvim_win_set_width(cur_win_id, half_width)
+    vim.api.nvim_win_resize(cur_win_id, half_width, -1)
   end
 end
 

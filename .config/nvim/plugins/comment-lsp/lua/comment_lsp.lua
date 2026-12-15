@@ -8,7 +8,7 @@ local function run_command(bufnr, command)
     client:exec_cmd({
       title = command,
       command = command,
-      arguments = { vim.uri_from_bufnr(bufnr) },
+      arguments = { vim.uri.from_buf(bufnr) },
     }, { bufnr = bufnr })
   end
 end

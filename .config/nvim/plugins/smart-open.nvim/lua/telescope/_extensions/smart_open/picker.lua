@@ -42,14 +42,14 @@ function M.start(opts)
   local finder = Finder(history, {
     display = make_display(opts),
     cwd = opts.cwd,
-    cwd_only = vim.F.if_nil(opts.cwd_only, config.cwd_only),
+    cwd_only = vim.nonnil(opts.cwd_only, config.cwd_only),
     -- stylua: ignore
-    ignore_patterns = vim.F.if_nil(
+    ignore_patterns = vim.nonnil(
       opts.ignore_patterns, config.ignore_patterns
     ),
-    show_scores = vim.F.if_nil(opts.show_scores, config.show_scores),
+    show_scores = vim.nonnil(opts.show_scores, config.show_scores),
     match_algorithm = opts.match_algorithm or config.match_algorithm,
-    result_limit = vim.F.if_nil(opts.result_limit, config.result_limit),
+    result_limit = vim.nonnil(opts.result_limit, config.result_limit),
   }, context)
   opts.get_status_text = finder.get_status_text
 
