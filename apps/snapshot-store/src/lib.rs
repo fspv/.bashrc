@@ -364,7 +364,12 @@ impl Store {
             if Some(id) == current {
                 continue;
             }
-            files::remove_directory_if_present(&self.generation_at(id)?.path)?;
+            let trash_path = self
+                .root
+                .path()
+                .join(RelPath::new(&format!(".trash-{id}"))?);
+            files::rename(&self.generation_at(id)?.path, &trash_path)?;
+            files::remove_directory_if_present(&trash_path)?;
             removed.push(id);
         }
         Ok(removed)

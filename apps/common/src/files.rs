@@ -102,17 +102,33 @@ pub fn create_directory_and_parents(path: &AbsPath) -> Result<()> {
 /// # Errors
 /// Returns [`Error::File`] if the directory exists but cannot be removed.
 pub fn remove_directory_if_present(path: &AbsPath) -> Result<()> {
-    if path.as_path().is_dir() {
-        return fs::remove_dir_all(path).add_path("remove", path);
+    if !path.as_path().is_dir() {
+        return Ok(());
     }
-    Ok(())
+    let entries = fs::read_dir(path)
+        .add_path("list", path)?
+        .map(|entry| {
+            let entry = entry?;
+            Ok((entry.file_name(), entry.file_type()?))
+        })
+        .collect::<std::io::Result<Vec<_>>>()
+        .add_path("list", path)?;
+    for (name, file_type) in entries {
+        let entry = path.join(RelPath::new(&name)?);
+        if file_type.is_dir() {
+            remove_directory_if_present(&entry)?;
+        } else {
+            fs::remove_file(&entry).add_path("remove", &entry)?;
+        }
+    }
+    fs::remove_dir(path).add_path("remove", path)
 }
 
 /// # Errors
 /// Returns [`Error::File`] if the path exists but cannot be removed.
 pub fn remove_file_or_directory_if_present(path: &AbsPath) -> Result<()> {
     if path.as_path().is_dir() {
-        return fs::remove_dir_all(path).add_path("remove", path);
+        return remove_directory_if_present(path);
     }
     if fs::symlink_metadata(path).is_ok() {
         return fs::remove_file(path).add_path("remove", path);
@@ -443,6 +459,7 @@ mod tests {
     use crate::abs_path::AbsPath;
     use crate::files::{
         CopyReport, all_files_are_still_present_in, copy_tree, copy_tree_if_present,
+        remove_directory_if_present,
     };
 
     fn abs(path: &Path) -> &AbsPath {
@@ -610,6 +627,20 @@ mod tests {
 
         fs::remove_file(source.join("pack/one.pack")).unwrap();
         assert!(!all_files_are_still_present_in(abs(&copy), abs(&source)).unwrap());
+    }
+
+    #[test]
+    fn removes_a_tree_without_following_symlinks_out_of_it() {
+        let root = tempfile::tempdir().unwrap();
+        write(&root.path().join("outside/kept"), "contents");
+        write(&root.path().join("tree/nested/file"), "contents");
+        std::os::unix::fs::symlink(root.path().join("outside"), root.path().join("tree/link"))
+            .unwrap();
+
+        remove_directory_if_present(abs(&root.path().join("tree"))).unwrap();
+
+        assert!(!root.path().join("tree").exists());
+        assert!(root.path().join("outside/kept").is_file());
     }
 
     #[test]
