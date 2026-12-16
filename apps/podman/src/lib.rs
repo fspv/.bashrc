@@ -2,10 +2,10 @@
 //! unprivileged user through `su-exec`.
 
 use std::fmt;
-use std::path::Path;
 use std::process::Stdio;
 use std::time::Duration;
 
+use common::abs_path::AbsPath;
 use common::{Error, Result, run_output, run_streaming, run_streaming_checked};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
@@ -67,8 +67,8 @@ impl Podman {
     ///
     /// # Errors
     /// Returns [`Error::Spawn`] if the service cannot be started.
-    pub async fn serve_api(&self, socket: &Path) -> Result<i32> {
-        let url = format!("unix://{}", socket.display());
+    pub async fn serve_api(&self, socket: &AbsPath) -> Result<i32> {
+        let url = format!("unix://{socket}");
         run_streaming(
             "su-exec",
             &[&self.user, "podman", "system", "service", "--time=0", &url],
@@ -78,8 +78,8 @@ impl Podman {
 
     /// # Errors
     /// Returns [`Error::Failed`] if the API on `socket` does not answer.
-    pub async fn probe_api(&self, socket: &Path) -> Result<()> {
-        let url = format!("unix://{}", socket.display());
+    pub async fn probe_api(&self, socket: &AbsPath) -> Result<()> {
+        let url = format!("unix://{socket}");
         self.podman_output(&["--remote", "--url", &url, "version"])
             .await
             .map(drop)

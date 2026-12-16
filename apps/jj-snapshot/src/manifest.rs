@@ -1,10 +1,9 @@
 //! What a generation records about itself.
 
+use common::abs_path::{AbsPath, AbsPathBuf};
 use common::files;
-use std::path::{Path, PathBuf};
-
 use common::files::CopyReport;
-use common::{Error, Hostname, Result, ToolVersion};
+use common::{Error, Hostname, Result, ToolVersion, rel_path};
 use git::{Head, ObjectId};
 use jiff::Timestamp;
 use jj::{Bookmark, OperationId, WorkingCopy, WorkspaceRoot};
@@ -57,7 +56,7 @@ pub struct Manifest {
 impl Manifest {
     /// # Errors
     /// Returns an error if the manifest cannot be serialised or written.
-    pub fn write(&self, generation: &Path) -> Result<()> {
+    pub fn write(&self, generation: &AbsPath) -> Result<()> {
         let recorded = toml::to_string_pretty(self)
             .map_err(|error| Error::State(format!("cannot serialise the manifest: {error}")))?;
         files::write_file_creating_parents(&manifest_path(generation), recorded.as_bytes())
@@ -65,13 +64,13 @@ impl Manifest {
 
     /// # Errors
     /// Returns an error if the manifest is missing or unreadable.
-    pub fn read(generation: &Path) -> Result<Self> {
+    pub fn read(generation: &AbsPath) -> Result<Self> {
         let path = manifest_path(generation);
         toml::from_str(&files::read_file_text(&path)?)
-            .map_err(|error| Error::Parse(format!("cannot read {}: {error}", path.display())))
+            .map_err(|error| Error::Parse(format!("cannot read {path}: {error}")))
     }
 }
 
-fn manifest_path(generation: &Path) -> PathBuf {
-    generation.join("manifest.toml")
+fn manifest_path(generation: &AbsPath) -> AbsPathBuf {
+    generation.join(rel_path!("manifest.toml"))
 }

@@ -1,8 +1,8 @@
 use std::fmt;
 use std::num::NonZeroU64;
-use std::path::PathBuf;
 use std::sync::{Mutex, PoisonError};
 
+use common::rel_path::RelPathBuf;
 use common::{Error, Result, run_output_env_sync, run_streaming_checked_sync};
 use git::{AuthorName, BranchName, ObjectId, PullRequestId, PullRequestNumber, StackLink};
 use serde::Deserialize;
@@ -230,7 +230,7 @@ pub fn pr_head(number: PullRequestNumber) -> Result<BranchName> {
 }
 
 pub struct UnresolvedThread {
-    pub path: PathBuf,
+    pub path: RelPathBuf,
     pub line: Option<NonZeroU64>,
     pub author: AuthorName,
     pub body: String,
@@ -238,7 +238,7 @@ pub struct UnresolvedThread {
 
 #[derive(Deserialize)]
 struct Thread {
-    path: Option<PathBuf>,
+    path: Option<RelPathBuf>,
     #[serde(rename = "startLine")]
     line: Option<NonZeroU64>,
     comments: Vec<Comment>,

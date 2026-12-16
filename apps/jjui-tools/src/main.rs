@@ -4,13 +4,15 @@ use std::fs::{self, File, TryLockError};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{ErrorKind, Read as _};
 use std::num::NonZeroU64;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::exit;
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, SystemTime};
 
 use clap::{Parser, Subcommand};
-use common::{Result, run_output_sync};
+use common::abs_path::{AbsPath, AbsPathBuf};
+use common::rel_path::{RelPath, RelPathBuf};
+use common::{Result, rel_path, run_output_sync};
 use git::{AuthorName, BranchName, Provider, PullRequestNumber};
 use jj::{ChangeId, Revset, StackGraph, bookmarks, colocated_repo_root, current_stack_tips, show};
 
@@ -37,7 +39,7 @@ enum Tool {
 }
 
 struct UnresolvedThread {
-    path: PathBuf,
+    path: RelPathBuf,
     line: Option<NonZeroU64>,
     author: AuthorName,
     body: String,
@@ -75,15 +77,19 @@ fn with_provider<T>(lookup: impl FnOnce(Provider, &str) -> Result<T>) -> Result<
     result
 }
 
-fn cache_dir() -> PathBuf {
+fn cache_dir() -> Result<AbsPathBuf> {
     std::env::var_os("XDG_CACHE_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".cache")))
-        .unwrap_or_else(std::env::temp_dir)
-        .join("jjui-tools")
+        .map(|cache| AbsPathBuf::new(PathBuf::from(cache)))
+        .or_else(|| {
+            std::env::var_os("HOME").map(|home| {
+                AbsPathBuf::new(PathBuf::from(home)).map(|home| home.join(rel_path!(".cache")))
+            })
+        })
+        .unwrap_or_else(|| AbsPathBuf::new(std::env::temp_dir()))
+        .map(|cache| cache.join(rel_path!("jjui-tools")))
 }
 
-fn is_fresh(path: &Path, ttl: Duration) -> bool {
+fn is_fresh(path: &AbsPath, ttl: Duration) -> bool {
     let Ok(modified) = fs::metadata(path).and_then(|m| m.modified()) else {
         return false;
     };
@@ -144,7 +150,7 @@ fn render_pr_header(request: Option<PullRequest>) -> Result<String> {
     if !threads.is_empty() {
         let _ = write!(header, "\n\x1b[1;33m{} unresolved:\x1b[0m", threads.len());
         for thread in threads {
-            let mut location = thread.path.display().to_string();
+            let mut location = thread.path.to_string();
             if let Some(line) = thread.line {
                 let _ = write!(location, ":{line}");
             }
@@ -166,10 +172,10 @@ fn render_pr_header(request: Option<PullRequest>) -> Result<String> {
     Ok(header)
 }
 
-fn cache_path(remote: &str, branch: &BranchName) -> PathBuf {
+fn cache_path(remote: &str, branch: &BranchName) -> Result<AbsPathBuf> {
     let mut hasher = DefaultHasher::new();
     (remote, branch.as_str()).hash(&mut hasher);
-    cache_dir().join(format!("pr-{:016x}", hasher.finish()))
+    Ok(cache_dir()?.join(RelPath::new(&format!("pr-{:016x}", hasher.finish()))?))
 }
 
 struct CachedHeader {
@@ -179,7 +185,7 @@ struct CachedHeader {
 
 fn cached_pr_header(branch: &BranchName) -> Result<Option<CachedHeader>> {
     with_provider(|_, remote| {
-        let mut file = match File::open(cache_path(remote, branch)) {
+        let mut file = match File::open(cache_path(remote, branch)?) {
             Ok(file) => file,
             Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error.into()),
@@ -195,13 +201,13 @@ fn cached_pr_header(branch: &BranchName) -> Result<Option<CachedHeader>> {
 
 struct RefreshEntry {
     branch: BranchName,
-    path: PathBuf,
+    path: AbsPathBuf,
     _lock: File,
 }
 
 impl RefreshEntry {
     fn acquire(remote: &str, branch: BranchName) -> Result<Option<Self>> {
-        let path = cache_path(remote, &branch);
+        let path = cache_path(remote, &branch)?;
         if is_fresh(&path, CACHE_TTL) {
             return Ok(None);
         }
@@ -256,7 +262,7 @@ fn prefetch_pr_headers(change_id: &ChangeId) -> Result<()> {
         return Ok(());
     }
     with_provider(|provider, remote| {
-        fs::create_dir_all(cache_dir())?;
+        fs::create_dir_all(cache_dir()?)?;
         let entries: Vec<RefreshEntry> = branches
             .into_iter()
             .filter_map(|branch| RefreshEntry::acquire(remote, branch).transpose())

@@ -2,7 +2,6 @@
 //! they differ from their `std::fs` counterparts.
 
 use std::collections::HashMap;
-use std::ffi::OsString;
 use std::fs::{self, Metadata};
 use std::io::Write as _;
 use std::os::unix::fs::MetadataExt as _;
@@ -10,19 +9,21 @@ use std::path::{Path, PathBuf};
 
 use rustix::fs::{AtFlags, CWD, Timespec, Timestamps, utimensat};
 
+use crate::abs_path::AbsPath;
+use crate::rel_path::{RelPath, RelPathBuf};
 use crate::{Error, Result};
 
 /// Attaches the operation and path to an [`std::io::Error`], which on its own
 /// says only what went wrong and never where.
 trait PathContext<T> {
-    fn add_path(self, operation: &'static str, path: &Path) -> Result<T>;
+    fn add_path(self, operation: &'static str, path: &AbsPath) -> Result<T>;
 }
 
 impl<T> PathContext<T> for std::io::Result<T> {
-    fn add_path(self, operation: &'static str, path: &Path) -> Result<T> {
+    fn add_path(self, operation: &'static str, path: &AbsPath) -> Result<T> {
         self.map_err(|source| Error::File {
             operation,
-            path: path.to_path_buf(),
+            path: path.as_path().to_path_buf(),
             source,
         })
     }
@@ -30,7 +31,7 @@ impl<T> PathContext<T> for std::io::Result<T> {
 
 /// # Errors
 /// Returns [`Error::File`] if the path cannot be read.
-pub fn read_metadata_without_following_symlinks(path: &Path) -> Result<Metadata> {
+pub fn read_metadata_without_following_symlinks(path: &AbsPath) -> Result<Metadata> {
     fs::symlink_metadata(path).add_path("stat", path)
 }
 
@@ -38,29 +39,30 @@ pub fn read_metadata_without_following_symlinks(path: &Path) -> Result<Metadata>
 ///
 /// # Errors
 /// Returns [`Error::File`] if the directory cannot be read.
-pub fn list_directory(path: &Path) -> Result<Vec<OsString>> {
+pub fn list_directory(path: &AbsPath) -> Result<Vec<RelPathBuf>> {
     let mut names = Vec::new();
     for entry in fs::read_dir(path).add_path("list", path)? {
-        names.push(entry.add_path("list", path)?.file_name());
+        let name = entry.add_path("list", path)?.file_name();
+        names.push(RelPath::new(&name)?.to_buf());
     }
     Ok(names)
 }
 
 /// # Errors
 /// Returns [`Error::File`] if the file cannot be read.
-pub fn read_file_bytes(path: &Path) -> Result<Vec<u8>> {
+pub fn read_file_bytes(path: &AbsPath) -> Result<Vec<u8>> {
     fs::read(path).add_path("read", path)
 }
 
 /// # Errors
 /// Returns [`Error::File`] if the file cannot be read or is not utf-8.
-pub fn read_file_text(path: &Path) -> Result<String> {
+pub fn read_file_text(path: &AbsPath) -> Result<String> {
     fs::read_to_string(path).add_path("read", path)
 }
 
 /// # Errors
 /// Returns [`Error::File`] if the file or its parent directories cannot be written.
-pub fn write_file_creating_parents(path: &Path, contents: &[u8]) -> Result<()> {
+pub fn write_file_creating_parents(path: &AbsPath, contents: &[u8]) -> Result<()> {
     if let Some(parent) = path.parent() {
         create_directory_and_parents(parent)?;
     }
@@ -74,7 +76,7 @@ pub fn write_file_creating_parents(path: &Path, contents: &[u8]) -> Result<()> {
 ///
 /// # Errors
 /// Returns [`Error::File`] if the file cannot be created or written.
-pub fn write_file_if_absent(path: &Path, contents: &[u8]) -> Result<bool> {
+pub fn write_file_if_absent(path: &AbsPath, contents: &[u8]) -> Result<bool> {
     match fs::File::create_new(path) {
         Ok(mut file) => {
             file.write_all(contents).add_path("write", path)?;
@@ -83,7 +85,7 @@ pub fn write_file_if_absent(path: &Path, contents: &[u8]) -> Result<bool> {
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
         Err(source) => Err(Error::File {
             operation: "create",
-            path: path.to_path_buf(),
+            path: path.as_path().to_path_buf(),
             source,
         }),
     }
@@ -93,14 +95,14 @@ pub fn write_file_if_absent(path: &Path, contents: &[u8]) -> Result<bool> {
 ///
 /// # Errors
 /// Returns [`Error::File`] if the directory cannot be created.
-pub fn create_directory_and_parents(path: &Path) -> Result<()> {
+pub fn create_directory_and_parents(path: &AbsPath) -> Result<()> {
     fs::create_dir_all(path).add_path("create", path)
 }
 
 /// # Errors
 /// Returns [`Error::File`] if the directory exists but cannot be removed.
-pub fn remove_directory_if_present(path: &Path) -> Result<()> {
-    if path.is_dir() {
+pub fn remove_directory_if_present(path: &AbsPath) -> Result<()> {
+    if path.as_path().is_dir() {
         return fs::remove_dir_all(path).add_path("remove", path);
     }
     Ok(())
@@ -108,8 +110,8 @@ pub fn remove_directory_if_present(path: &Path) -> Result<()> {
 
 /// # Errors
 /// Returns [`Error::File`] if the path exists but cannot be removed.
-pub fn remove_file_or_directory_if_present(path: &Path) -> Result<()> {
-    if path.is_dir() {
+pub fn remove_file_or_directory_if_present(path: &AbsPath) -> Result<()> {
+    if path.as_path().is_dir() {
         return fs::remove_dir_all(path).add_path("remove", path);
     }
     if fs::symlink_metadata(path).is_ok() {
@@ -120,7 +122,7 @@ pub fn remove_file_or_directory_if_present(path: &Path) -> Result<()> {
 
 /// # Errors
 /// Returns [`Error::File`] if the rename fails.
-pub fn rename(from: &Path, to: &Path) -> Result<()> {
+pub fn rename(from: &AbsPath, to: &AbsPath) -> Result<()> {
     fs::rename(from, to).add_path("rename", from)
 }
 
@@ -129,7 +131,10 @@ pub fn rename(from: &Path, to: &Path) -> Result<()> {
 ///
 /// # Errors
 /// Returns [`Error::File`] if the copy fails.
-pub fn copy_file_preserving_modification_time(source: &Path, destination: &Path) -> Result<()> {
+pub fn copy_file_preserving_modification_time(
+    source: &AbsPath,
+    destination: &AbsPath,
+) -> Result<()> {
     fs::copy(source, destination).add_path("copy", source)?;
     let metadata = read_metadata_without_following_symlinks(source)?;
     set_modification_time(
@@ -139,7 +144,7 @@ pub fn copy_file_preserving_modification_time(source: &Path, destination: &Path)
     )
 }
 
-fn set_modification_time(path: &Path, modified: Timestamp, flags: AtFlags) -> Result<()> {
+fn set_modification_time(path: &AbsPath, modified: Timestamp, flags: AtFlags) -> Result<()> {
     let time = Timespec {
         tv_sec: modified.seconds,
         tv_nsec: modified.nanoseconds,
@@ -148,28 +153,28 @@ fn set_modification_time(path: &Path, modified: Timestamp, flags: AtFlags) -> Re
         last_access: time,
         last_modification: time,
     };
-    utimensat(CWD, path, &times, flags).map_err(|errno| Error::File {
+    utimensat(CWD, path.as_path(), &times, flags).map_err(|errno| Error::File {
         operation: "set the modification time of",
-        path: path.to_path_buf(),
+        path: path.as_path().to_path_buf(),
         source: errno.into(),
     })
 }
 
 /// # Errors
 /// Returns [`Error::File`] if the link cannot be created.
-pub fn create_hard_link_replacing_existing(existing: &Path, link: &Path) -> Result<()> {
+pub fn create_hard_link_replacing_existing(existing: &AbsPath, link: &AbsPath) -> Result<()> {
     replacing_existing(link, || fs::hard_link(existing, link)).add_path("hardlink", link)
 }
 
 /// # Errors
 /// Returns [`Error::File`] if the link cannot be created.
-pub fn create_symlink_replacing_existing(target: &Path, link: &Path) -> Result<()> {
+pub fn create_symlink_replacing_existing(target: &Path, link: &AbsPath) -> Result<()> {
     replacing_existing(link, || std::os::unix::fs::symlink(target, link)).add_path("symlink", link)
 }
 
 /// # Errors
 /// Returns [`Error::File`] if the link cannot be read.
-pub fn read_symlink_target(link: &Path) -> Result<PathBuf> {
+pub fn read_symlink_target(link: &AbsPath) -> Result<PathBuf> {
     fs::read_link(link).add_path("read the target of", link)
 }
 
@@ -177,7 +182,7 @@ pub fn read_symlink_target(link: &Path) -> Result<PathBuf> {
 /// an existing tree. Retrying costs a syscall only in that case, whereas checking
 /// beforehand would cost one every time.
 fn replacing_existing(
-    link: &Path,
+    link: &AbsPath,
     create: impl Fn() -> std::io::Result<()>,
 ) -> std::io::Result<()> {
     match create() {
@@ -240,7 +245,7 @@ impl Signature {
         }
     }
 
-    fn of_path(path: &Path) -> Result<Self> {
+    fn of_path(path: &AbsPath) -> Result<Self> {
         Ok(Self::of(&read_metadata_without_following_symlinks(path)?))
     }
 
@@ -256,9 +261,9 @@ impl Signature {
 }
 
 fn is_unchanged_copy(
-    source: &Path,
+    source: &AbsPath,
     source_signature: Signature,
-    candidate: &Path,
+    candidate: &AbsPath,
     candidate_signature: Option<Signature>,
 ) -> Result<bool> {
     let Some(existing) = candidate_signature else {
@@ -286,7 +291,11 @@ fn is_unchanged_copy(
 ///
 /// # Errors
 /// Returns [`Error::File`] if an entry cannot be read or written.
-pub fn copy_tree(source: &Path, destination: &Path, reuse: Option<&Path>) -> Result<CopyReport> {
+pub fn copy_tree(
+    source: &AbsPath,
+    destination: &AbsPath,
+    reuse: Option<&AbsPath>,
+) -> Result<CopyReport> {
     if let Some(parent) = destination.parent() {
         create_directory_and_parents(parent)?;
     }
@@ -306,9 +315,9 @@ pub fn copy_tree(source: &Path, destination: &Path, reuse: Option<&Path>) -> Res
 /// # Errors
 /// Returns [`Error::File`] if an entry cannot be read or written.
 pub fn copy_tree_if_present(
-    source: &Path,
-    destination: &Path,
-    reuse: Option<&Path>,
+    source: &AbsPath,
+    destination: &AbsPath,
+    reuse: Option<&AbsPath>,
 ) -> Result<CopyReport> {
     if fs::symlink_metadata(source).is_err() {
         return Ok(CopyReport::default());
@@ -325,7 +334,7 @@ pub fn copy_tree_if_present(
 ///
 /// # Errors
 /// Returns [`Error::File`] if `source` cannot be read.
-pub fn all_files_are_still_present_in(source: &Path, candidate: &Path) -> Result<bool> {
+pub fn all_files_are_still_present_in(source: &AbsPath, candidate: &AbsPath) -> Result<bool> {
     let held = signatures_by_name(candidate)?;
     for name in list_directory(source)? {
         let entry = source.join(&name);
@@ -345,9 +354,9 @@ pub fn all_files_are_still_present_in(source: &Path, candidate: &Path) -> Result
 }
 
 fn copy_directory(
-    source: &Path,
-    destination: &Path,
-    reuse: Option<&Path>,
+    source: &AbsPath,
+    destination: &AbsPath,
+    reuse: Option<&AbsPath>,
     report: &mut CopyReport,
 ) -> Result<()> {
     create_directory_and_parents(destination)?;
@@ -384,9 +393,9 @@ fn copy_directory(
 }
 
 fn copy_file(
-    source: &Path,
-    destination: &Path,
-    reuse: Option<&Path>,
+    source: &AbsPath,
+    destination: &AbsPath,
+    reuse: Option<&AbsPath>,
     signature: Signature,
     report: &mut CopyReport,
 ) -> Result<()> {
@@ -413,8 +422,8 @@ fn copy_file(
 }
 
 /// A directory that is not there simply offers nothing to reuse.
-fn signatures_by_name(directory: &Path) -> Result<HashMap<OsString, Signature>> {
-    if !directory.is_dir() {
+fn signatures_by_name(directory: &AbsPath) -> Result<HashMap<RelPathBuf, Signature>> {
+    if !directory.as_path().is_dir() {
         return Ok(HashMap::new());
     }
     let mut signatures = HashMap::new();
@@ -431,7 +440,14 @@ mod tests {
     use std::os::unix::fs::MetadataExt as _;
     use std::path::Path;
 
-    use super::{CopyReport, all_files_are_still_present_in, copy_tree, copy_tree_if_present};
+    use crate::abs_path::AbsPath;
+    use crate::files::{
+        CopyReport, all_files_are_still_present_in, copy_tree, copy_tree_if_present,
+    };
+
+    fn abs(path: &Path) -> &AbsPath {
+        AbsPath::new(path).unwrap()
+    }
 
     fn write(path: &Path, contents: &str) {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -449,8 +465,8 @@ mod tests {
         write(&root.path().join("source/loose"), "second");
 
         let report = copy_tree(
-            &root.path().join("source"),
-            &root.path().join("destination"),
+            abs(&root.path().join("source")),
+            abs(&root.path().join("destination")),
             None,
         )
         .unwrap();
@@ -471,11 +487,11 @@ mod tests {
         write(&source.join("pack/one"), "first");
         write(&source.join("refs/main"), "old");
         let first = root.path().join("first");
-        copy_tree(&source, &first, None).unwrap();
+        copy_tree(abs(&source), abs(&first), None).unwrap();
 
         write(&source.join("refs/main"), "new");
         let second = root.path().join("second");
-        let report = copy_tree(&source, &second, Some(&first)).unwrap();
+        let report = copy_tree(abs(&source), abs(&second), Some(abs(&first))).unwrap();
 
         assert_eq!((report.linked_files, report.copied_files), (1, 1));
         assert_eq!(
@@ -495,11 +511,11 @@ mod tests {
         let source = root.path().join("state");
         write(&source, "aaa");
         let first = root.path().join("first");
-        copy_tree(&source, &first, None).unwrap();
+        copy_tree(abs(&source), abs(&first), None).unwrap();
 
         write(&source, "bbb");
         let second = root.path().join("second");
-        let report = copy_tree(&source, &second, Some(&first)).unwrap();
+        let report = copy_tree(abs(&source), abs(&second), Some(abs(&first))).unwrap();
 
         assert_eq!(
             report,
@@ -518,9 +534,9 @@ mod tests {
         write(&root.path().join("source/one"), "contents");
 
         let report = copy_tree(
-            &root.path().join("source"),
-            &root.path().join("destination"),
-            Some(&root.path().join("absent")),
+            abs(&root.path().join("source")),
+            abs(&root.path().join("destination")),
+            Some(abs(&root.path().join("absent"))),
         )
         .unwrap();
 
@@ -532,8 +548,8 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
 
         let report = copy_tree_if_present(
-            &root.path().join("absent"),
-            &root.path().join("destination"),
+            abs(&root.path().join("absent")),
+            abs(&root.path().join("destination")),
             None,
         )
         .unwrap();
@@ -549,8 +565,8 @@ mod tests {
         std::os::unix::fs::symlink("target", root.path().join("source/link")).unwrap();
 
         copy_tree(
-            &root.path().join("source"),
-            &root.path().join("destination"),
+            abs(&root.path().join("source")),
+            abs(&root.path().join("destination")),
             None,
         )
         .unwrap();
@@ -567,8 +583,8 @@ mod tests {
         fs::create_dir_all(root.path().join("source/op_heads/heads")).unwrap();
 
         copy_tree(
-            &root.path().join("source"),
-            &root.path().join("destination"),
+            abs(&root.path().join("source")),
+            abs(&root.path().join("destination")),
             None,
         )
         .unwrap();
@@ -582,18 +598,18 @@ mod tests {
         let source = root.path().join("source");
         write(&source.join("pack/one.pack"), "contents");
         let copy = root.path().join("copy");
-        copy_tree(&source, &copy, None).unwrap();
+        copy_tree(abs(&source), abs(&copy), None).unwrap();
 
-        assert!(all_files_are_still_present_in(&copy, &source).unwrap());
+        assert!(all_files_are_still_present_in(abs(&copy), abs(&source)).unwrap());
 
         write(&source.join("two.pack"), "added later");
         assert!(
-            all_files_are_still_present_in(&copy, &source).unwrap(),
+            all_files_are_still_present_in(abs(&copy), abs(&source)).unwrap(),
             "new files in the source do not invalidate what the copy holds"
         );
 
         fs::remove_file(source.join("pack/one.pack")).unwrap();
-        assert!(!all_files_are_still_present_in(&copy, &source).unwrap());
+        assert!(!all_files_are_still_present_in(abs(&copy), abs(&source)).unwrap());
     }
 
     #[test]
@@ -603,10 +619,10 @@ mod tests {
         write(&source.join("file"), "contents");
         std::os::unix::fs::symlink("file", source.join("link")).unwrap();
         let first = root.path().join("first");
-        copy_tree(&source, &first, None).unwrap();
+        copy_tree(abs(&source), abs(&first), None).unwrap();
 
         let second = root.path().join("second");
-        let report = copy_tree(&source, &second, Some(&first)).unwrap();
+        let report = copy_tree(abs(&source), abs(&second), Some(abs(&first))).unwrap();
 
         assert_eq!((report.linked_files, report.copied_files), (2, 0));
         assert_eq!(

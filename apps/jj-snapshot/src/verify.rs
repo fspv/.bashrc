@@ -5,8 +5,7 @@
 //! still be in the repository — is shared with this one by hardlink, so re-reading
 //! it would cost a minute of network round trips to learn nothing.
 
-use std::path::Path;
-
+use common::abs_path::AbsPath;
 use common::{Error, Result};
 use git::{GitDirectory, ObjectId, Repo};
 use jj::{JjDirectory, OperationId};
@@ -59,13 +58,12 @@ impl Expectation {
 /// # Errors
 /// Returns [`Error::State`] if an operation is absent, or a git error if any
 /// object that should be reachable is missing.
-pub fn generation(generation: &Path, expected: &Expectation) -> Result<Checked> {
+pub fn generation(generation: &AbsPath, expected: &Expectation) -> Result<Checked> {
     let jj_state = JjDirectory::in_checkout(generation);
     for operation in &expected.operation_heads {
-        if !jj_state.operation(operation).exists() {
+        if !jj_state.operation(operation)?.as_path().exists() {
             return Err(Error::State(format!(
-                "{} names operation {operation} but does not contain it",
-                generation.display()
+                "{generation} names operation {operation} but does not contain it"
             )));
         }
     }

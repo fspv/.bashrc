@@ -55,10 +55,7 @@ fn print_generations(store: &Store) -> Result<()> {
         println!("{}{marker}", generation.id());
     }
     for unfinished in store.unfinished_staging_directories()? {
-        println!(
-            "{} (unfinished run, left for inspection)",
-            unfinished.display()
-        );
+        println!("{unfinished} (unfinished run, left for inspection)");
     }
     Ok(())
 }

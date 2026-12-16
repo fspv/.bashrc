@@ -170,10 +170,7 @@ fn print_generation_summaries(store: &Store) -> Result<()> {
         );
     }
     for unfinished in store.unfinished_staging_directories()? {
-        println!(
-            "{} (unfinished run, left for inspection)",
-            unfinished.display()
-        );
+        println!("{unfinished} (unfinished run, left for inspection)");
     }
     Ok(())
 }

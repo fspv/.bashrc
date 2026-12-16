@@ -1,8 +1,8 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::num::NonZeroU64;
-use std::path::PathBuf;
 
+use common::rel_path::RelPathBuf;
 use common::{Error, Result, run_output_env_sync, run_streaming_checked_sync};
 pub use git::BranchName;
 use git::{AuthorName, PullRequestNumber};
@@ -236,7 +236,7 @@ pub fn prs_for_branches(branches: &[BranchName]) -> Result<Vec<Option<PullReques
 /// An unresolved review thread on a pull request, summarized by its first comment.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UnresolvedThread {
-    pub path: PathBuf,
+    pub path: RelPathBuf,
     /// `None` for outdated threads whose line no longer exists.
     pub line: Option<NonZeroU64>,
     pub author: AuthorName,
@@ -290,7 +290,7 @@ struct RawThreadNodes {
 struct RawThread {
     #[serde(rename = "isResolved")]
     is_resolved: bool,
-    path: PathBuf,
+    path: RelPathBuf,
     line: Option<NonZeroU64>,
     comments: RawCommentNodes,
 }

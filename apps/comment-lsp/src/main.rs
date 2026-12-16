@@ -3,7 +3,7 @@ mod cache;
 mod rpc;
 
 use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -11,6 +11,8 @@ use std::thread;
 
 use clap::Parser;
 use common::Result;
+use common::abs_path::AbsPathBuf;
+use common::rel_path::{RelPath, RelPathBuf};
 use serde_json::{Value, json};
 
 #[derive(Parser)]
@@ -24,15 +26,15 @@ struct Cli {
     agent_cmd: String,
     /// Directory for cached comments (default: $XDG_CACHE_HOME/comment-lsp).
     #[arg(long)]
-    cache_dir: Option<PathBuf>,
+    cache_dir: Option<AbsPathBuf>,
 }
 
 struct Server {
     agent_cmd: String,
-    cache_root: PathBuf,
-    project_root: PathBuf,
+    cache_root: AbsPathBuf,
+    project_root: AbsPathBuf,
     documents: HashMap<String, String>,
-    in_flight: Arc<Mutex<HashSet<PathBuf>>>,
+    in_flight: Arc<Mutex<HashSet<AbsPathBuf>>>,
     outgoing: Sender<Value>,
     next_request_id: AtomicI64,
 }
@@ -56,7 +58,7 @@ fn main() -> Result<()> {
     let mut server = Server {
         agent_cmd: cli.agent_cmd,
         cache_root,
-        project_root: std::env::current_dir()?,
+        project_root: AbsPathBuf::current_dir()?,
         documents: HashMap::new(),
         in_flight: Arc::new(Mutex::new(HashSet::new())),
         outgoing,
@@ -157,7 +159,9 @@ impl Server {
             return self.respond(id, &Value::Null);
         };
         let hash = cache::content_hash(text);
-        let cache_path = cache::comment_file(&self.cache_root, &relative_path, &hash);
+        let Ok(cache_path) = cache::comment_file(&self.cache_root, &relative_path, &hash) else {
+            return self.respond(id, &Value::Null);
+        };
         let Some(comments) = cache::load(&cache_path) else {
             return self.respond(id, &Value::Null);
         };
@@ -203,7 +207,7 @@ impl Server {
             if command == Some("commentLsp.regenerate")
                 && let Some(relative_path) = self.relative_path(uri)
             {
-                let _ = std::fs::remove_dir_all(self.cache_root.join(relative_path));
+                let _ = std::fs::remove_dir_all(self.cache_root.join(&relative_path));
             }
             self.schedule_generation(uri);
         }
@@ -216,8 +220,10 @@ impl Server {
             return;
         };
         let hash = cache::content_hash(text);
-        let cache_path = cache::comment_file(&self.cache_root, &relative_path, &hash);
-        if cache_path.exists() {
+        let Ok(cache_path) = cache::comment_file(&self.cache_root, &relative_path, &hash) else {
+            return;
+        };
+        if cache_path.as_path().exists() {
             return;
         }
         {
@@ -230,13 +236,12 @@ impl Server {
             }
         }
         let agent_cmd = self.agent_cmd.clone();
-        let relative_path_text = relative_path.to_string_lossy().into_owned();
         let text = text.clone();
         let in_flight = Arc::clone(&self.in_flight);
         let outgoing = self.outgoing.clone();
         let refresh_id = self.next_request_id.fetch_add(1, Ordering::Relaxed);
         thread::spawn(move || {
-            let generated = agent::generate_comments(&agent_cmd, &relative_path_text, &text)
+            let generated = agent::generate_comments(&agent_cmd, &relative_path, &text)
                 .and_then(|comments| cache::store(&cache_path, &comments));
             in_flight
                 .lock()
@@ -259,11 +264,9 @@ impl Server {
         });
     }
 
-    fn relative_path(&self, uri: &str) -> Option<PathBuf> {
+    fn relative_path(&self, uri: &str) -> Option<RelPathBuf> {
         let path = uri_to_path(uri)?;
-        path.strip_prefix(&self.project_root)
-            .ok()
-            .map(Path::to_path_buf)
+        path.strip_prefix(&self.project_root).map(RelPath::to_buf)
     }
 
     fn respond(&self, id: Option<&Value>, result: &Value) {
@@ -283,6 +286,6 @@ impl Server {
     }
 }
 
-fn uri_to_path(uri: &str) -> Option<PathBuf> {
-    Some(PathBuf::from(uri.strip_prefix("file://")?))
+fn uri_to_path(uri: &str) -> Option<AbsPathBuf> {
+    AbsPathBuf::new(PathBuf::from(uri.strip_prefix("file://")?)).ok()
 }

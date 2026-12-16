@@ -1,7 +1,6 @@
 //! Putting a generation's state onto a fresh checkout.
 
-use std::path::Path;
-
+use common::abs_path::AbsPath;
 use common::files::{self, CopyReport};
 use common::{Error, Result};
 use git::{GitDirectory, Head, Repo};
@@ -30,12 +29,12 @@ pub struct Restored {
 /// working copy has changes, and a filesystem or command error if any step fails.
 pub fn run(target: &Workspace, generation: &Generation) -> Result<Restored> {
     let manifest = Manifest::read(generation.path())?;
-    let repo = Repo::in_worktree(target.root().as_path());
+    let repo = Repo::in_worktree(target.root().path());
 
     let stored_git = GitDirectory::in_checkout(generation.path());
     let stored_jj = JjDirectory::in_checkout(generation.path());
-    let checkout_git = GitDirectory::in_checkout(target.root().as_path());
-    let checkout_jj = JjDirectory::in_checkout(target.root().as_path());
+    let checkout_git = GitDirectory::in_checkout(target.root().path());
+    let checkout_jj = JjDirectory::in_checkout(target.root().path());
 
     require_present_in_checkout(checkout_jj.path())?;
     require_present_in_checkout(checkout_git.path())?;
@@ -80,13 +79,12 @@ pub fn run(target: &Workspace, generation: &Generation) -> Result<Restored> {
     })
 }
 
-fn require_present_in_checkout(path: &Path) -> Result<()> {
-    if path.is_dir() {
+fn require_present_in_checkout(path: &AbsPath) -> Result<()> {
+    if path.as_path().is_dir() {
         return Ok(());
     }
     Err(Error::State(format!(
-        "`{}` is missing: restore expects a colocated jj checkout",
-        path.display()
+        "`{path}` is missing: restore expects a colocated jj checkout"
     )))
 }
 

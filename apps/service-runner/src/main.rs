@@ -1,8 +1,8 @@
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
 use std::time::Duration;
 
-use common::{Error, Result, files, run_streaming_checked};
+use common::abs_path::{AbsPath, AbsPathBuf};
+use common::{Error, Result, files, rel_path, run_streaming_checked};
 use podman::{ContainerName, Podman};
 use tokio::task::JoinHandle;
 use tokio::time::sleep;
@@ -28,7 +28,7 @@ async fn main() -> Result<()> {
     let podman = Podman::as_user("svc");
 
     prepare_runtime_dir().await?;
-    chown_path("/home/svc/.local/share/containers").await?;
+    chown_path(AbsPath::new("/home/svc/.local/share/containers")?).await?;
 
     info!("running initial podman-compose down to clear stale state");
     match podman.compose_down().await {
@@ -36,10 +36,11 @@ async fn main() -> Result<()> {
         Err(error) => warn!(%error, "initial down failed (continuing)"),
     }
 
+    let socket = AbsPath::new("/run/user/1000/podman/podman.sock")?.to_buf();
     let discovery: JoinHandle<()> = tokio::spawn(discovery_loop(podman.clone()));
-    let api_socket: JoinHandle<()> = tokio::spawn(podman_api_loop(podman.clone()));
+    let api_socket: JoinHandle<()> = tokio::spawn(podman_api_loop(podman.clone(), socket.clone()));
 
-    wait_for_podman_api(&podman).await;
+    wait_for_podman_api(&podman, &socket).await;
 
     info!("spawning podman events watcher for first container death");
     let events_watcher: JoinHandle<Result<Option<ContainerName>>> = tokio::spawn({
@@ -115,20 +116,20 @@ async fn main() -> Result<()> {
 }
 
 async fn prepare_runtime_dir() -> Result<()> {
-    let runtime_dir = "/run/user/1000";
-    info!(path = runtime_dir, "mkdir XDG_RUNTIME_DIR");
-    files::create_directory_and_parents(Path::new(runtime_dir))?;
+    let runtime_dir = AbsPath::new("/run/user/1000")?;
+    info!(path = %runtime_dir, "mkdir XDG_RUNTIME_DIR");
+    files::create_directory_and_parents(runtime_dir)?;
     chown_path(runtime_dir).await?;
 
-    let podman_dir = format!("{runtime_dir}/podman");
+    let podman_dir = runtime_dir.join(rel_path!("podman"));
     info!(path = %podman_dir, "mkdir podman api socket dir");
-    files::create_directory_and_parents(Path::new(&podman_dir))?;
+    files::create_directory_and_parents(&podman_dir)?;
     chown_path(&podman_dir).await
 }
 
-async fn chown_path(path: &str) -> Result<()> {
-    info!(path, "chown svc:svc");
-    run_streaming_checked("chown", &["svc:svc", path]).await
+async fn chown_path(path: &AbsPath) -> Result<()> {
+    info!(%path, "chown svc:svc");
+    run_streaming_checked("chown", &["svc:svc", &path.to_string()]).await
 }
 
 async fn post_startup_prune(podman: Podman) {
@@ -144,14 +145,11 @@ fn log_prune_result(kind: &str, result: Result<()>) {
     }
 }
 
-async fn podman_api_loop(podman: Podman) {
+async fn podman_api_loop(podman: Podman, socket: AbsPathBuf) {
     info!("podman system service supervisor started");
     loop {
         info!("spawning podman system service");
-        match podman
-            .serve_api(Path::new("/run/user/1000/podman/podman.sock"))
-            .await
-        {
+        match podman.serve_api(&socket).await {
             Ok(exit) => warn!(exit, "podman system service exited, restarting in 5s"),
             Err(error) => error!(%error, "spawn podman system service failed"),
         }
@@ -159,12 +157,8 @@ async fn podman_api_loop(podman: Podman) {
     }
 }
 
-async fn wait_for_podman_api(podman: &Podman) {
-    let socket = Path::new("/run/user/1000/podman/podman.sock");
-    info!(
-        socket = %socket.display(),
-        "waiting for podman API to respond"
-    );
+async fn wait_for_podman_api(podman: &Podman, socket: &AbsPath) {
+    info!(%socket, "waiting for podman API to respond");
     loop {
         match podman.probe_api(socket).await {
             Ok(()) => {

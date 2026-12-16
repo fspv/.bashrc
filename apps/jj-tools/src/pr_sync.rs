@@ -1,9 +1,9 @@
 use std::collections::HashSet;
 use std::io::{self, Write};
-use std::path::Path;
 
 use clap::Args;
 use common::Result;
+use common::abs_path::AbsPath;
 use git::{AuthorName, BranchName, ObjectId, PullRequestId, PullRequestNumber, StackLink};
 use jj::{
     Bookmark, BookmarkName, Revset, StackGraph, colocated_repo_root, conflicted_bookmarks,
@@ -387,7 +387,7 @@ fn describe_stack_link(stack_link: &StackLink) -> Option<String> {
     }
 }
 
-fn print_plan(me: Option<&AuthorName>, plan: &[PlanEntry], repo_root: &Path) {
+fn print_plan(me: Option<&AuthorName>, plan: &[PlanEntry], repo_root: &AbsPath) {
     if let Some(me) = me {
         println!("Plan (you are @{me}):");
     } else {
@@ -431,7 +431,7 @@ fn print_plan(me: Option<&AuthorName>, plan: &[PlanEntry], repo_root: &Path) {
             _ => {}
         }
     }
-    println!("Repo dir: {}", repo_root.display());
+    println!("Repo dir: {repo_root}");
 }
 
 fn confirm(prompt: &str) -> Result<bool> {

@@ -1,7 +1,6 @@
 //! Writing a new generation.
 
-use std::path::Path;
-
+use common::abs_path::AbsPath;
 use common::files::{self, CopyReport};
 use common::{Error, Hostname, Result, ToolVersion};
 use git::{GitDirectory, ObjectId, Repo};
@@ -48,7 +47,7 @@ pub fn run(request: &Request) -> Result<Outcome> {
     let started = Timestamp::now();
     workspace.snapshot_working_copy()?;
 
-    let repo = Repo::in_worktree(workspace.root().as_path());
+    let repo = Repo::in_worktree(workspace.root().path());
     let pointers = Pointers::read(workspace, &repo)?;
     let [operation] = pointers.operation_heads.as_slice() else {
         return Err(Error::State(format!(
@@ -64,11 +63,7 @@ pub fn run(request: &Request) -> Result<Outcome> {
 
     let previous = store.current_generation()?;
     let staging = store.stage(GenerationId::at(started))?;
-    let copied = copy_repository_state(
-        workspace.root().as_path(),
-        staging.path(),
-        previous.as_ref(),
-    )?;
+    let copied = copy_repository_state(workspace.root().path(), staging.path(), previous.as_ref())?;
     pointers.write(staging.path())?;
 
     let checked = verify::generation(
@@ -158,8 +153,8 @@ impl AlreadyProven {
 /// `.git/lfs` holds blobs that live on the remote — jj does not run git's LFS
 /// filters, so its commits contain the real file contents anyway.
 fn copy_repository_state(
-    checkout: &Path,
-    generation: &Path,
+    checkout: &AbsPath,
+    generation: &AbsPath,
     previous: Option<&Generation>,
 ) -> Result<CopiedState> {
     let source_git = GitDirectory::in_checkout(checkout);

@@ -1,71 +1,72 @@
 //! A typed wrapper over the `git` CLI, scoped to a specific repository.
 
 use std::fmt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::str::FromStr;
 
+use common::abs_path::{AbsPath, AbsPathBuf};
 use common::files::{self, CopyReport};
-use common::{Error, Result, ToolVersion, run_output_sync};
+use common::{Error, Result, ToolVersion, rel_path, run_output_sync};
 use serde::{Deserialize, Serialize};
 
 /// Where git keeps its state in a checkout.
 #[derive(Debug, Clone)]
-pub struct GitDirectory(PathBuf);
+pub struct GitDirectory(AbsPathBuf);
 
 impl GitDirectory {
     #[must_use]
-    pub fn in_checkout(root: &Path) -> Self {
-        Self(root.join(".git"))
+    pub fn in_checkout(root: &AbsPath) -> Self {
+        Self(root.join(rel_path!(".git")))
     }
 
     #[must_use]
-    pub fn path(&self) -> &Path {
+    pub fn path(&self) -> &AbsPath {
         &self.0
     }
 
     #[must_use]
-    pub fn objects(&self) -> PathBuf {
-        self.0.join("objects")
+    pub fn objects(&self) -> AbsPathBuf {
+        self.0.join(rel_path!("objects"))
     }
 
     #[must_use]
-    pub fn packs(&self) -> PathBuf {
-        self.objects().join("pack")
+    pub fn packs(&self) -> AbsPathBuf {
+        self.objects().join(rel_path!("pack"))
     }
 
     #[must_use]
-    pub fn reflogs(&self) -> PathBuf {
-        self.0.join("logs")
+    pub fn reflogs(&self) -> AbsPathBuf {
+        self.0.join(rel_path!("logs"))
     }
 
     #[must_use]
-    pub fn submodules(&self) -> PathBuf {
-        self.0.join("modules")
+    pub fn submodules(&self) -> AbsPathBuf {
+        self.0.join(rel_path!("modules"))
     }
 
     #[must_use]
-    pub fn local_excludes(&self) -> PathBuf {
-        self.0.join("info")
+    pub fn local_excludes(&self) -> AbsPathBuf {
+        self.0.join(rel_path!("info"))
     }
 
     #[must_use]
-    pub fn config(&self) -> PathBuf {
-        self.0.join("config")
+    pub fn config(&self) -> AbsPathBuf {
+        self.0.join(rel_path!("config"))
     }
 
     #[must_use]
-    pub fn packed_refs(&self) -> PathBuf {
-        self.0.join("packed-refs")
+    pub fn packed_refs(&self) -> AbsPathBuf {
+        self.0.join(rel_path!("packed-refs"))
     }
 
     #[must_use]
-    pub fn loose_refs(&self) -> PathBuf {
-        self.0.join("refs")
+    pub fn loose_refs(&self) -> AbsPathBuf {
+        self.0.join(rel_path!("refs"))
     }
 
     #[must_use]
-    pub fn head(&self) -> PathBuf {
-        self.0.join("HEAD")
+    pub fn head(&self) -> AbsPathBuf {
+        self.0.join(rel_path!("HEAD"))
     }
 }
 
@@ -82,7 +83,7 @@ impl GitDirectory {
 pub fn add_absent_objects(source: &GitDirectory, destination: &GitDirectory) -> Result<CopyReport> {
     let mut report = CopyReport::default();
     for name in files::list_directory(&source.objects())? {
-        if name == "info" {
+        if name.as_path() == Path::new("info") {
             continue;
         }
         let from = source.objects().join(&name);
@@ -95,7 +96,7 @@ pub fn add_absent_objects(source: &GitDirectory, destination: &GitDirectory) -> 
     Ok(report)
 }
 
-fn add_if_absent(source: &Path, destination: &Path, report: &mut CopyReport) -> Result<()> {
+fn add_if_absent(source: &AbsPath, destination: &AbsPath, report: &mut CopyReport) -> Result<()> {
     if files::read_metadata_without_following_symlinks(destination).is_ok() {
         return Ok(());
     }
@@ -336,8 +337,8 @@ impl fmt::Display for Head {
 /// How git is pointed at the repository it should act on.
 #[derive(Debug, Clone)]
 enum Location {
-    Worktree(PathBuf),
-    GitDir(PathBuf),
+    Worktree(AbsPathBuf),
+    GitDir(AbsPathBuf),
 }
 
 #[derive(Debug, Clone)]
@@ -349,18 +350,18 @@ impl Repo {
     /// A repository addressed through its working copy, so worktree-aware
     /// commands (`reset`, `restore`) operate on the checked-out files.
     #[must_use]
-    pub fn in_worktree(root: &Path) -> Self {
+    pub fn in_worktree(root: &AbsPath) -> Self {
         Self {
-            location: Location::Worktree(root.to_path_buf()),
+            location: Location::Worktree(root.to_buf()),
         }
     }
 
     /// A repository addressed through its git directory alone, which is how a
     /// mirrored copy with no working copy is inspected.
     #[must_use]
-    pub fn in_git_directory(path: &Path) -> Self {
+    pub fn in_git_directory(path: &AbsPath) -> Self {
         Self {
-            location: Location::GitDir(path.to_path_buf()),
+            location: Location::GitDir(path.to_buf()),
         }
     }
 
@@ -474,10 +475,11 @@ impl Repo {
     }
 }
 
-fn require_utf8_path(path: &Path) -> Result<String> {
-    path.to_str()
+fn require_utf8_path(path: &AbsPath) -> Result<String> {
+    path.as_path()
+        .to_str()
         .map(str::to_string)
-        .ok_or_else(|| Error::Parse(format!("path is not utf-8: {}", path.display())))
+        .ok_or_else(|| Error::Parse(format!("path is not utf-8: {path}")))
 }
 
 /// # Errors

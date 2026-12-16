@@ -6,7 +6,9 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tracing::Level;
 
+pub mod abs_path;
 pub mod files;
+pub mod rel_path;
 
 /// Errors shared across the tool crates.
 #[derive(Debug, Error)]
@@ -32,6 +34,10 @@ pub enum Error {
         #[source]
         source: std::io::Error,
     },
+    #[error("`{0}` is not an absolute path")]
+    NotAbsolute(PathBuf),
+    #[error("`{0}` is not a relative path without empty, `.` or `..` components")]
+    NotRelative(PathBuf),
     #[error("could not parse output: {0}")]
     Parse(String),
     #[error("{0}")]

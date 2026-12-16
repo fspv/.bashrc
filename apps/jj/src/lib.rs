@@ -1,12 +1,15 @@
 use std::collections::{HashSet, VecDeque};
 use std::fmt;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::str::FromStr;
 
+use common::abs_path::{AbsPath, AbsPathBuf};
 use common::files;
+use common::rel_path::RelPath;
 use common::{
-    Error, Result, ToolVersion, run_output_sync, run_streaming_checked_sync, run_streaming_sync,
+    Error, Result, ToolVersion, rel_path, run_output_sync, run_streaming_checked_sync,
+    run_streaming_sync,
 };
 use git::ObjectId;
 use serde::{Deserialize, Serialize};
@@ -361,20 +364,23 @@ pub fn git_export() -> Result<()> {
 /// # Errors
 /// Returns an error if `jj workspace root` fails, the `.jj/repo` pointer cannot be
 /// read, or the resolved path has an unexpected shape.
-pub fn colocated_repo_root() -> Result<PathBuf> {
-    let workspace_root = PathBuf::from(run_output_sync("jj", &["workspace", "root"])?);
-    let repo_pointer = workspace_root.join(".jj").join("repo");
-    if repo_pointer.is_dir() {
+pub fn colocated_repo_root() -> Result<AbsPathBuf> {
+    let workspace_root = AbsPathBuf::new(PathBuf::from(run_output_sync(
+        "jj",
+        &["workspace", "root"],
+    )?))?;
+    let repo_pointer = workspace_root.join(rel_path!(".jj/repo"));
+    if repo_pointer.as_path().is_dir() {
         return Ok(workspace_root);
     }
     let content = fs::read_to_string(&repo_pointer)?;
-    let target = workspace_root.join(".jj").join(content.trim());
-    let target = target.canonicalize().unwrap_or(target);
+    let target = workspace_root.as_path().join(".jj").join(content.trim());
+    let target = AbsPathBuf::new(target.canonicalize().unwrap_or(target))?;
     target
         .parent()
-        .and_then(Path::parent)
-        .map(Path::to_path_buf)
-        .ok_or_else(|| Error::Parse(format!("unexpected .jj/repo target: {}", target.display())))
+        .and_then(AbsPath::parent)
+        .map(AbsPath::to_buf)
+        .ok_or_else(|| Error::Parse(format!("unexpected .jj/repo target: {target}")))
 }
 
 /// Run `jj show` for a change with inherited stdio; returns the exit code.
@@ -396,36 +402,36 @@ pub fn version() -> Result<ToolVersion> {
 
 /// Where jj keeps its state in a workspace.
 #[derive(Debug, Clone)]
-pub struct JjDirectory(PathBuf);
+pub struct JjDirectory(AbsPathBuf);
 
 impl JjDirectory {
     #[must_use]
-    pub fn in_checkout(root: &Path) -> Self {
-        Self(root.join(".jj"))
+    pub fn in_checkout(root: &AbsPath) -> Self {
+        Self(root.join(rel_path!(".jj")))
     }
 
     #[must_use]
-    pub fn path(&self) -> &Path {
+    pub fn path(&self) -> &AbsPath {
         &self.0
     }
 
     #[must_use]
-    pub fn operation_heads(&self) -> PathBuf {
-        self.0.join("repo").join("op_heads").join("heads")
+    pub fn operation_heads(&self) -> AbsPathBuf {
+        self.0.join(rel_path!("repo/op_heads/heads"))
+    }
+
+    /// # Errors
+    /// Returns an error if the operation id is not a relative path.
+    pub fn operation(&self, operation: &OperationId) -> Result<AbsPathBuf> {
+        Ok(self
+            .0
+            .join(rel_path!("repo/op_store/operations"))
+            .join(RelPath::new(operation.as_str())?))
     }
 
     #[must_use]
-    pub fn operation(&self, operation: &OperationId) -> PathBuf {
-        self.0
-            .join("repo")
-            .join("op_store")
-            .join("operations")
-            .join(operation.as_str())
-    }
-
-    #[must_use]
-    pub fn working_copy_checkout(&self) -> PathBuf {
-        self.0.join("working_copy").join("checkout")
+    pub fn working_copy_checkout(&self) -> AbsPathBuf {
+        self.0.join(rel_path!("working_copy/checkout"))
     }
 }
 
@@ -461,17 +467,17 @@ pub struct Bookmark {
 
 /// The directory a jj workspace lives in.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct WorkspaceRoot(PathBuf);
+pub struct WorkspaceRoot(AbsPathBuf);
 
 impl WorkspaceRoot {
     #[must_use]
-    pub fn as_path(&self) -> &Path {
+    pub fn path(&self) -> &AbsPath {
         &self.0
     }
 }
 
-impl From<PathBuf> for WorkspaceRoot {
-    fn from(path: PathBuf) -> Self {
+impl From<AbsPathBuf> for WorkspaceRoot {
+    fn from(path: AbsPathBuf) -> Self {
         Self(path)
     }
 }
@@ -480,13 +486,13 @@ impl FromStr for WorkspaceRoot {
     type Err = Error;
 
     fn from_str(path: &str) -> Result<Self> {
-        Ok(Self(PathBuf::from(path)))
+        AbsPathBuf::from_str(path).map(Self)
     }
 }
 
 impl fmt::Display for WorkspaceRoot {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.0.display().fmt(f)
+        self.0.fmt(f)
     }
 }
 
@@ -527,17 +533,18 @@ impl Workspace {
     ///
     /// # Errors
     /// Returns an error if the pointer file cannot be read.
-    pub fn repo_dir(&self) -> Result<PathBuf> {
-        let pointer = self.root.as_path().join(".jj").join("repo");
-        if pointer.is_dir() {
+    pub fn repo_dir(&self) -> Result<AbsPathBuf> {
+        let pointer = self.root.path().join(rel_path!(".jj/repo"));
+        if pointer.as_path().is_dir() {
             return Ok(pointer);
         }
         let target = self
             .root
+            .path()
             .as_path()
             .join(".jj")
             .join(files::read_file_text(&pointer)?.trim());
-        Ok(target.canonicalize().unwrap_or(target))
+        AbsPathBuf::new(target.canonicalize().unwrap_or(target))
     }
 
     /// The operations the repo currently has as heads.
@@ -545,10 +552,10 @@ impl Workspace {
     /// # Errors
     /// Returns an error if the op heads directory cannot be listed.
     pub fn op_heads(&self) -> Result<Vec<OperationId>> {
-        let heads = self.repo_dir()?.join("op_heads").join("heads");
+        let heads = self.repo_dir()?.join(rel_path!("op_heads/heads"));
         let mut ids: Vec<OperationId> = files::list_directory(&heads)?
             .iter()
-            .map(|name| OperationId(name.to_string_lossy().into_owned()))
+            .map(|name| OperationId(name.as_path().to_string_lossy().into_owned()))
             .collect();
         ids.sort();
         Ok(ids)
@@ -693,6 +700,7 @@ impl Workspace {
 
     fn path(&self) -> Result<&str> {
         self.root
+            .path()
             .as_path()
             .to_str()
             .ok_or_else(|| Error::Parse(format!("path is not utf-8: {}", self.root)))

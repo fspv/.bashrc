@@ -8,6 +8,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use common::abs_path::{AbsPath, AbsPathBuf};
 use jj::{JjDirectory, Workspace, WorkspaceRoot};
 use jj_snapshot::verify::Verified;
 use jj_snapshot::{backup, restore};
@@ -40,7 +41,7 @@ impl Fixture {
         Self {
             root,
             origin,
-            store: StoreRoot::from(store),
+            store: StoreRoot::from(AbsPathBuf::new(store).unwrap()),
         }
     }
 
@@ -55,7 +56,9 @@ impl Fixture {
                 name,
             ],
         );
-        Workspace::at(WorkspaceRoot::from(self.root.path().join(name)))
+        Workspace::at(WorkspaceRoot::from(
+            AbsPathBuf::new(self.root.path().join(name)).unwrap(),
+        ))
     }
 
     fn store(&self) -> Store {
@@ -92,7 +95,7 @@ fn jj(directory: &Path, arguments: &[&str]) -> String {
 }
 
 fn jj_in(workspace: &Workspace, arguments: &[&str]) -> String {
-    run(workspace.root().as_path(), "jj", arguments)
+    run(workspace.root().path().as_path(), "jj", arguments)
 }
 
 fn query(workspace: &Workspace, revset: &str, template: &str) -> String {
@@ -119,7 +122,7 @@ fn operation_log(workspace: &Workspace) -> String {
 }
 
 fn file_in(workspace: &Workspace, name: &str) -> PathBuf {
-    workspace.root().as_path().join(name)
+    workspace.root().path().as_path().join(name)
 }
 
 /// The stack the old ref-based backup got wrong: a change that was an anonymous
@@ -286,14 +289,14 @@ fn a_generation_holds_every_file_of_the_source_jj_directory() {
 
     assert_eq!(
         paths_under_jj_state(generation.path()),
-        paths_under_jj_state(source.root().as_path())
+        paths_under_jj_state(source.root().path())
     );
 }
 
-fn paths_under_jj_state(root: &Path) -> Vec<String> {
+fn paths_under_jj_state(root: &AbsPath) -> Vec<String> {
     let state = JjDirectory::in_checkout(root);
     let mut found = Vec::new();
-    collect_paths_below(state.path(), state.path(), &mut found);
+    collect_paths_below(state.path().as_path(), state.path().as_path(), &mut found);
     found.sort();
     found
 }
@@ -342,16 +345,19 @@ fn losing_an_object_the_last_generation_held_forces_a_full_verification() {
     let source = fixture.clone_repo("source");
     make_work(&source);
     fs::write(file_in(&source, "orphan"), "kept by nothing\n").unwrap();
-    let orphan = git(source.root().as_path(), &["hash-object", "-w", "orphan"]);
+    let orphan = git(
+        source.root().path().as_path(),
+        &["hash-object", "-w", "orphan"],
+    );
     fs::remove_file(file_in(&source, "orphan")).unwrap();
     let store = fixture.store();
     back_up(&source, &store);
 
-    let loose =
-        source
-            .root()
-            .as_path()
-            .join(format!(".git/objects/{}/{}", &orphan[..2], &orphan[2..]));
+    let loose = source.root().path().as_path().join(format!(
+        ".git/objects/{}/{}",
+        &orphan[..2],
+        &orphan[2..]
+    ));
     fs::remove_file(loose).unwrap();
     next_second();
     let second = back_up(&source, &store);

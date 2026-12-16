@@ -1,5 +1,6 @@
 use std::fmt::Write as _;
 
+use common::rel_path::RelPath;
 use common::{Error, Result, run_output_sync};
 
 use crate::cache::Comment;
@@ -8,7 +9,7 @@ use crate::cache::Comment;
 /// snippet where `%s` is replaced with the (double-quote escaped) prompt.
 pub fn generate_comments(
     agent_cmd_template: &str,
-    relative_path: &str,
+    relative_path: &RelPath,
     text: &str,
 ) -> Result<Vec<Comment>> {
     let prompt = build_prompt(relative_path, text);
@@ -17,7 +18,7 @@ pub fn generate_comments(
     parse_comments(&output)
 }
 
-fn build_prompt(relative_path: &str, text: &str) -> String {
+fn build_prompt(relative_path: &RelPath, text: &str) -> String {
     let mut numbered = String::new();
     for (index, line) in text.lines().enumerate() {
         let _ = writeln!(numbered, "{}: {line}", index + 1);

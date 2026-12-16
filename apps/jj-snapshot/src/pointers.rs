@@ -9,9 +9,10 @@
 //! content, then write the pointers that were read.
 
 use std::fmt::Write as _;
-use std::path::Path;
 
+use common::abs_path::AbsPath;
 use common::files;
+use common::rel_path::RelPath;
 use common::{Error, Result};
 use git::{GitDirectory, Head, Ref, Repo};
 use jj::{JjDirectory, OperationId, Workspace};
@@ -28,7 +29,7 @@ impl Pointers {
     /// # Errors
     /// Returns an error if git or jj cannot report their pointers.
     pub fn read(workspace: &Workspace, repo: &Repo) -> Result<Self> {
-        let jj_state = JjDirectory::in_checkout(workspace.root().as_path());
+        let jj_state = JjDirectory::in_checkout(workspace.root().path());
         Ok(Self {
             refs: repo.refs()?,
             head: repo.head()?,
@@ -45,7 +46,7 @@ impl Pointers {
     ///
     /// # Errors
     /// Returns [`Error::File`] if a pointer cannot be written.
-    pub fn write(&self, generation: &Path) -> Result<()> {
+    pub fn write(&self, generation: &AbsPath) -> Result<()> {
         let git = GitDirectory::in_checkout(generation);
         let jj_state = JjDirectory::in_checkout(generation);
 
@@ -57,7 +58,9 @@ impl Pointers {
         files::remove_directory_if_present(&jj_state.operation_heads())?;
         files::create_directory_and_parents(&jj_state.operation_heads())?;
         for operation in &self.operation_heads {
-            let recorded = jj_state.operation_heads().join(operation.to_string());
+            let recorded = jj_state
+                .operation_heads()
+                .join(RelPath::new(operation.as_str())?);
             files::write_file_creating_parents(&recorded, &[])?;
         }
         files::write_file_creating_parents(
