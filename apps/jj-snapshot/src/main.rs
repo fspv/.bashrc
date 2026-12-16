@@ -89,7 +89,14 @@ fn back_up_repository(args: RepositoryArgs) -> Result<()> {
         store: &store,
         retention: &Retention::default(),
     })?;
-    let manifest = &outcome.manifest;
+    let published = match outcome {
+        backup::Outcome::Published(published) => published,
+        backup::Outcome::Unchanged(generation) => {
+            println!("{generation}: nothing has changed since, no new generation taken");
+            return Ok(());
+        }
+    };
+    let manifest = &published.manifest;
     println!(
         "{}: {} refs, @ {}, {}",
         manifest.generation,
@@ -104,8 +111,8 @@ fn back_up_repository(args: RepositoryArgs) -> Result<()> {
         format_bytes_in_binary_units(manifest.content.linked_bytes),
         manifest.content.linked_files,
     );
-    if !outcome.pruned.is_empty() {
-        println!("  pruned {} expired generations", outcome.pruned.len());
+    if !published.pruned.is_empty() {
+        println!("  pruned {} expired generations", published.pruned.len());
     }
     Ok(())
 }

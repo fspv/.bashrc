@@ -6,6 +6,8 @@ use std::fs::{self, Metadata};
 use std::io::Write as _;
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::thread;
 
 use rustix::fs::{AtFlags, CWD, Timespec, Timestamps, utimensat};
 
@@ -46,6 +48,134 @@ pub fn list_directory(path: &AbsPath) -> Result<Vec<RelPathBuf>> {
         names.push(RelPath::new(&name)?.to_buf());
     }
     Ok(names)
+}
+
+/// Everything at any depth below `root` that is not a directory, as paths relative
+/// to `root`.
+///
+/// # Errors
+/// Returns [`Error::File`] if a directory cannot be read.
+pub fn list_files_below(root: &AbsPath) -> Result<Vec<RelPathBuf>> {
+    let tree = TreeListing::read(root)?;
+    Ok(tree
+        .directories_by_depth
+        .into_iter()
+        .flatten()
+        .flat_map(|directory| directory.files)
+        .collect())
+}
+
+/// What one directory of a tree holds. Every path is relative to the root of the
+/// tree.
+struct TreeDirectory {
+    /// Empty for the root itself.
+    path: RelPathBuf,
+    subdirectories: Vec<RelPathBuf>,
+    /// Everything else directly inside: files, and symlinks whatever they point at.
+    files: Vec<RelPathBuf>,
+}
+
+impl TreeDirectory {
+    /// Lists the directory at `path` below `root`.
+    fn read(root: &AbsPath, path: &RelPath) -> Result<Self> {
+        let location = root.join(path);
+        let mut subdirectories = Vec::new();
+        let mut files = Vec::new();
+        for entry in fs::read_dir(&location).add_path("list", &location)? {
+            let entry = entry.add_path("list", &location)?;
+            let entry_path = path.join(RelPath::new(&entry.file_name())?);
+            if entry.file_type().add_path("list", &location)?.is_dir() {
+                subdirectories.push(entry_path);
+            } else {
+                files.push(entry_path);
+            }
+        }
+        Ok(Self {
+            path: path.to_buf(),
+            subdirectories,
+            files,
+        })
+    }
+}
+
+/// Every directory of a tree, the root included.
+struct TreeListing {
+    /// The directories grouped by how many levels below the root they are,
+    /// starting with the group that holds the root alone.
+    directories_by_depth: Vec<Vec<TreeDirectory>>,
+}
+
+impl TreeListing {
+    /// Reads every directory at and below `root`, several at a time, and returns
+    /// once all of them have been read to the end.
+    fn read(root: &AbsPath) -> Result<Self> {
+        let mut directories_by_depth = Vec::new();
+        let mut paths_at_this_depth = vec![crate::rel_path!("").to_buf()];
+        while !paths_at_this_depth.is_empty() {
+            let directories =
+                try_map_concurrently(&paths_at_this_depth, |path| TreeDirectory::read(root, path))?;
+            paths_at_this_depth = directories
+                .iter()
+                .flat_map(|directory| directory.subdirectories.clone())
+                .collect();
+            directories_by_depth.push(directories);
+        }
+        Ok(Self {
+            directories_by_depth,
+        })
+    }
+
+    /// Every directory, each one after the directory it is in.
+    fn directories(&self) -> Vec<&TreeDirectory> {
+        self.directories_by_depth.iter().flatten().collect()
+    }
+}
+
+/// Calls `action` on every item and returns what the calls returned, in the order
+/// of `items`. Up to 32 calls run at the same time, on as many threads.
+///
+/// Once a call fails no further call is started, and the failure of one such call
+/// is returned instead of the results. A panic in `action` reaches the caller.
+fn try_map_concurrently<Item: Sync, Output: Send>(
+    items: &[Item],
+    action: impl Fn(&Item) -> Result<Output> + Sync,
+) -> Result<Vec<Output>> {
+    let worker_count = 32.min(items.len());
+    let next_index = AtomicUsize::new(0);
+    let take_items_until_none_is_left = || {
+        let mut outputs_by_index = Vec::new();
+        loop {
+            let index = next_index.fetch_add(1, Ordering::Relaxed);
+            let Some(item) = items.get(index) else {
+                return Ok(outputs_by_index);
+            };
+            match action(item) {
+                Ok(output) => outputs_by_index.push((index, output)),
+                Err(error) => {
+                    next_index.store(items.len(), Ordering::Relaxed);
+                    return Err(error);
+                }
+            }
+        }
+    };
+    let mut outputs_by_index = thread::scope(|scope| -> Result<Vec<(usize, Output)>> {
+        let workers: Vec<_> = (0..worker_count)
+            .map(|_| scope.spawn(take_items_until_none_is_left))
+            .collect();
+        let mut outputs_by_index = Vec::new();
+        for worker in workers {
+            match worker.join() {
+                Ok(outputs_of_worker) => outputs_by_index.append(&mut outputs_of_worker?),
+                Err(panic) => std::panic::resume_unwind(panic),
+            }
+        }
+        Ok(outputs_by_index)
+    })?;
+    outputs_by_index.sort_unstable_by_key(|(index, _)| *index);
+    Ok(outputs_by_index
+        .into_iter()
+        .map(|(_, output)| output)
+        .collect())
 }
 
 /// # Errors
@@ -99,29 +229,34 @@ pub fn create_directory_and_parents(path: &AbsPath) -> Result<()> {
     fs::create_dir_all(path).add_path("create", path)
 }
 
+/// Removes `path` and everything below it: first the files, several directories
+/// at a time, then the emptied directories from the deepest up.
+///
+/// The tree is listed in full before anything is removed, because removing
+/// entries from a directory that is still being read makes a network filesystem
+/// skip some of the rest.
+///
 /// # Errors
 /// Returns [`Error::File`] if the directory exists but cannot be removed.
 pub fn remove_directory_if_present(path: &AbsPath) -> Result<()> {
     if !path.as_path().is_dir() {
         return Ok(());
     }
-    let entries = fs::read_dir(path)
-        .add_path("list", path)?
-        .map(|entry| {
-            let entry = entry?;
-            Ok((entry.file_name(), entry.file_type()?))
-        })
-        .collect::<std::io::Result<Vec<_>>>()
-        .add_path("list", path)?;
-    for (name, file_type) in entries {
-        let entry = path.join(RelPath::new(&name)?);
-        if file_type.is_dir() {
-            remove_directory_if_present(&entry)?;
-        } else {
-            fs::remove_file(&entry).add_path("remove", &entry)?;
+    let tree = TreeListing::read(path)?;
+    try_map_concurrently(&tree.directories(), |directory| {
+        for file in &directory.files {
+            let file_path = path.join(file);
+            fs::remove_file(&file_path).add_path("remove", &file_path)?;
         }
+        Ok(())
+    })?;
+    for directories_at_one_depth in tree.directories_by_depth.iter().rev() {
+        try_map_concurrently(directories_at_one_depth, |directory| {
+            let directory_path = path.join(&directory.path);
+            fs::remove_dir(&directory_path).add_path("remove", &directory_path)
+        })?;
     }
-    fs::remove_dir(path).add_path("remove", path)
+    Ok(())
 }
 
 /// # Errors
@@ -303,7 +438,8 @@ fn is_unchanged_copy(
 ///
 /// Directories are walked in lockstep, so deciding what can be reused costs one
 /// directory read per directory rather than one lookup per file — on a network
-/// filesystem that is the difference between seconds and minutes.
+/// filesystem that is the difference between seconds and minutes. Several
+/// directories are copied at a time.
 ///
 /// # Errors
 /// Returns [`Error::File`] if an entry cannot be read or written.
@@ -318,7 +454,7 @@ pub fn copy_tree(
     let mut report = CopyReport::default();
     let signature = Signature::of_path(source)?;
     if signature.directory {
-        copy_directory(source, destination, reuse, &mut report)?;
+        report += copy_directory(source, destination, reuse)?;
     } else {
         copy_file(source, destination, reuse, signature, &mut report)?;
     }
@@ -351,14 +487,23 @@ pub fn copy_tree_if_present(
 /// # Errors
 /// Returns [`Error::File`] if `source` cannot be read.
 pub fn all_files_are_still_present_in(source: &AbsPath, candidate: &AbsPath) -> Result<bool> {
+    let tree = TreeListing::read(source)?;
+    let present_by_directory = try_map_concurrently(&tree.directories(), |directory| {
+        files_directly_inside_are_present_in(
+            &source.join(&directory.path),
+            &candidate.join(&directory.path),
+        )
+    })?;
+    Ok(present_by_directory.into_iter().all(|present| present))
+}
+
+/// Whether the directory `candidate` holds, at the same size, every file directly
+/// inside the directory `source`.
+fn files_directly_inside_are_present_in(source: &AbsPath, candidate: &AbsPath) -> Result<bool> {
     let held = signatures_by_name(candidate)?;
     for name in list_directory(source)? {
-        let entry = source.join(&name);
-        let signature = Signature::of_path(&entry)?;
+        let signature = Signature::of_path(&source.join(&name))?;
         if signature.directory {
-            if !all_files_are_still_present_in(&entry, &candidate.join(&name))? {
-                return Ok(false);
-            }
             continue;
         }
         match held.get(&name) {
@@ -369,26 +514,102 @@ pub fn all_files_are_still_present_in(source: &AbsPath, candidate: &AbsPath) -> 
     Ok(true)
 }
 
+/// Whether `copy`, made from `original` earlier, still holds everything
+/// `original` does now.
+///
+/// It does if [`copy_tree`] of `original`, given `copy` as the tree to reuse,
+/// would hardlink every file and copy none. `original` is a file or a directory.
+/// What only `copy` has does not count against it, and an `original` that is not
+/// there leaves nothing for `copy` to lack.
+///
+/// # Errors
+/// Returns [`Error::File`] if an entry cannot be read.
+pub fn is_copy_up_to_date(original: &AbsPath, copy: &AbsPath) -> Result<bool> {
+    if fs::symlink_metadata(original).is_err() {
+        return Ok(true);
+    }
+    let signature = Signature::of_path(original)?;
+    if !signature.directory {
+        return is_unchanged_copy(original, signature, copy, Signature::of_path(copy).ok());
+    }
+    let tree = TreeListing::read(original)?;
+    let up_to_date_by_directory = try_map_concurrently(&tree.directories(), |directory| {
+        files_directly_inside_are_unchanged_in(
+            &original.join(&directory.path),
+            &copy.join(&directory.path),
+        )
+    })?;
+    Ok(up_to_date_by_directory
+        .into_iter()
+        .all(|up_to_date| up_to_date))
+}
+
+/// Whether the directory `copy` holds, unchanged, every file directly inside the
+/// directory `original`.
+fn files_directly_inside_are_unchanged_in(original: &AbsPath, copy: &AbsPath) -> Result<bool> {
+    let held = signatures_by_name(copy)?;
+    for name in list_directory(original)? {
+        let file = original.join(&name);
+        let signature = Signature::of_path(&file)?;
+        if signature.directory {
+            continue;
+        }
+        if !is_unchanged_copy(
+            &file,
+            signature,
+            &copy.join(&name),
+            held.get(&name).copied(),
+        )? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Copies the directory `source` and everything below it, several directories at
+/// a time.
 fn copy_directory(
     source: &AbsPath,
     destination: &AbsPath,
     reuse: Option<&AbsPath>,
-    report: &mut CopyReport,
-) -> Result<()> {
+) -> Result<CopyReport> {
+    let tree = TreeListing::read(source)?;
+    let reports = try_map_concurrently(&tree.directories(), |directory| {
+        copy_files_directly_inside(
+            &source.join(&directory.path),
+            &destination.join(&directory.path),
+            reuse.map(|reuse| reuse.join(&directory.path)).as_deref(),
+        )
+    })?;
+    let mut report = CopyReport::default();
+    for directory_report in reports {
+        report += directory_report;
+    }
+    Ok(report)
+}
+
+/// Copies the files directly inside the directory `source` into `destination`,
+/// which it creates, hardlinking those the directory `reuse` holds unchanged. The
+/// directories inside `source` are left alone.
+fn copy_files_directly_inside(
+    source: &AbsPath,
+    destination: &AbsPath,
+    reuse: Option<&AbsPath>,
+) -> Result<CopyReport> {
     create_directory_and_parents(destination)?;
     let reusable = match reuse {
         Some(path) => signatures_by_name(path)?,
         None => HashMap::new(),
     };
+    let mut report = CopyReport::default();
     for name in list_directory(source)? {
         let entry = source.join(&name);
         let signature = Signature::of_path(&entry)?;
-        let placed = destination.join(&name);
-        let candidate = reuse.map(|path| path.join(&name));
         if signature.directory {
-            copy_directory(&entry, &placed, candidate.as_deref(), report)?;
             continue;
         }
+        let placed = destination.join(&name);
+        let candidate = reuse.map(|path| path.join(&name));
         let identical = match candidate {
             Some(existing) => {
                 is_unchanged_copy(&entry, signature, &existing, reusable.get(&name).copied())?
@@ -402,10 +623,10 @@ fn copy_directory(
                 report.linked_files += 1;
                 report.linked_bytes += signature.length;
             }
-            None => copy_file(&entry, &placed, None, signature, report)?,
+            None => copy_file(&entry, &placed, None, signature, &mut report)?,
         }
     }
-    Ok(())
+    Ok(report)
 }
 
 fn copy_file(
@@ -456,11 +677,13 @@ mod tests {
     use std::os::unix::fs::MetadataExt as _;
     use std::path::Path;
 
+    use crate::Error;
     use crate::abs_path::AbsPath;
     use crate::files::{
         CopyReport, all_files_are_still_present_in, copy_tree, copy_tree_if_present,
-        remove_directory_if_present,
+        is_copy_up_to_date, list_files_below, remove_directory_if_present, try_map_concurrently,
     };
+    use crate::rel_path::RelPath;
 
     fn abs(path: &Path) -> &AbsPath {
         AbsPath::new(path).unwrap()
@@ -627,6 +850,106 @@ mod tests {
 
         fs::remove_file(source.join("pack/one.pack")).unwrap();
         assert!(!all_files_are_still_present_in(abs(&copy), abs(&source)).unwrap());
+    }
+
+    #[test]
+    fn a_copy_is_up_to_date_until_a_file_of_the_original_is_rewritten() {
+        let root = tempfile::tempdir().unwrap();
+        let original = root.path().join("original");
+        write(&original.join("logs/HEAD"), "aaa");
+        let copy = root.path().join("copy");
+        copy_tree(abs(&original), abs(&copy), None).unwrap();
+
+        assert!(is_copy_up_to_date(abs(&original), abs(&copy)).unwrap());
+
+        write(&original.join("logs/HEAD"), "bbb");
+        assert!(!is_copy_up_to_date(abs(&original), abs(&copy)).unwrap());
+    }
+
+    #[test]
+    fn a_copy_lacking_a_file_of_the_original_is_not_up_to_date() {
+        let root = tempfile::tempdir().unwrap();
+        let original = root.path().join("original");
+        write(&original.join("logs/HEAD"), "contents");
+        let copy = root.path().join("copy");
+        copy_tree(abs(&original), abs(&copy), None).unwrap();
+
+        write(&original.join("logs/refs/main"), "added later");
+
+        assert!(!is_copy_up_to_date(abs(&original), abs(&copy)).unwrap());
+    }
+
+    #[test]
+    fn a_copy_of_a_single_file_is_up_to_date_until_the_file_is_rewritten() {
+        let root = tempfile::tempdir().unwrap();
+        let original = root.path().join("config");
+        write(&original, "aaa");
+        let copy = root.path().join("copy");
+        copy_tree(abs(&original), abs(&copy), None).unwrap();
+
+        assert!(is_copy_up_to_date(abs(&original), abs(&copy)).unwrap());
+
+        write(&original, "bbb");
+        assert!(!is_copy_up_to_date(abs(&original), abs(&copy)).unwrap());
+    }
+
+    #[test]
+    fn any_copy_is_up_to_date_with_an_original_that_is_not_there() {
+        let root = tempfile::tempdir().unwrap();
+
+        assert!(
+            is_copy_up_to_date(
+                abs(&root.path().join("absent")),
+                abs(&root.path().join("copy"))
+            )
+            .unwrap()
+        );
+    }
+
+    #[test]
+    fn a_concurrent_map_returns_its_results_in_the_order_of_the_items() {
+        let items: Vec<u32> = (0..200).collect();
+
+        let doubled = try_map_concurrently(&items, |item| Ok(item * 2)).unwrap();
+
+        assert_eq!(
+            doubled,
+            items.iter().map(|item| item * 2).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn a_concurrent_map_fails_when_one_of_its_calls_fails() {
+        let failure = try_map_concurrently(&[1, 2, 3], |item| {
+            if *item == 2 {
+                Err(Error::State("two is refused".to_string()))
+            } else {
+                Ok(*item)
+            }
+        })
+        .unwrap_err()
+        .to_string();
+
+        assert_eq!(failure, "two is refused");
+    }
+
+    #[test]
+    fn lists_the_files_at_every_depth_but_not_the_directories() {
+        let root = tempfile::tempdir().unwrap();
+        write(&root.path().join("pack/one"), "first");
+        write(&root.path().join("loose"), "second");
+        fs::create_dir_all(root.path().join("empty")).unwrap();
+
+        let mut files = list_files_below(abs(root.path())).unwrap();
+        files.sort();
+
+        assert_eq!(
+            files,
+            vec![
+                RelPath::new("loose").unwrap().to_buf(),
+                RelPath::new("pack/one").unwrap().to_buf()
+            ]
+        );
     }
 
     #[test]

@@ -6,6 +6,7 @@
 //! it would cost a minute of network round trips to learn nothing.
 
 use common::abs_path::AbsPath;
+use common::files;
 use common::{Error, Result};
 use git::{GitDirectory, ObjectId, Repo};
 use jj::{JjDirectory, OperationId};
@@ -55,10 +56,71 @@ impl Expectation {
     }
 }
 
+/// Checks a generation by reading its own files in the store.
+///
 /// # Errors
 /// Returns [`Error::State`] if an operation is absent, or a git error if any
 /// object that should be reachable is missing.
 pub fn generation(generation: &AbsPath, expected: &Expectation) -> Result<Checked> {
+    require_operation_heads(generation, expected)?;
+    walk_expected_objects(&GitDirectory::in_checkout(generation), expected)
+}
+
+/// Checks a generation whose object files have just been copied from the git
+/// directory `source_git`, reading `source_git`'s copies of them rather than the
+/// generation's own in the store.
+///
+/// Git walks a temporary git directory that has a symlink into `source_git` for
+/// each object file the generation holds, and for nothing else, so an object file
+/// the generation lacks is missing from the walk too. The name of an object file
+/// pins its contents, which is what lets `source_git`'s file stand in for the
+/// generation's. That is not so under `objects/info`, which is left out.
+///
+/// The generation's own files are walked after all if `source_git` no longer
+/// holds each of them at the same size, which is the case after a copy that was
+/// cut short and after a repack of the repository.
+///
+/// # Errors
+/// Returns [`Error::State`] if an operation is absent, or a git error if any
+/// object that should be reachable is missing.
+pub fn generation_copied_from(
+    generation: &AbsPath,
+    source_git: &GitDirectory,
+    expected: &Expectation,
+) -> Result<Checked> {
+    require_operation_heads(generation, expected)?;
+    let generation_git = GitDirectory::in_checkout(generation);
+    if !files::all_files_are_still_present_in(&generation_git.objects(), &source_git.objects())? {
+        return walk_expected_objects(&generation_git, expected);
+    }
+    let temporary_checkout = tempfile::tempdir()?;
+    let stand_in = GitDirectory::in_checkout(AbsPath::new(temporary_checkout.path())?);
+    make_recognisable_as_a_repository(&stand_in)?;
+    for object_file in files::list_files_below(&generation_git.objects())? {
+        if object_file.as_path().starts_with("info") {
+            continue;
+        }
+        let link = stand_in.objects().join(&object_file);
+        if let Some(parent) = link.parent() {
+            files::create_directory_and_parents(parent)?;
+        }
+        files::create_symlink_replacing_existing(
+            source_git.objects().join(&object_file).as_path(),
+            &link,
+        )?;
+    }
+    walk_expected_objects(&stand_in, expected)
+}
+
+/// Gives the git directory `git` the `HEAD` and the `refs` directory without
+/// which git does not treat a directory as a repository.
+fn make_recognisable_as_a_repository(git: &GitDirectory) -> Result<()> {
+    files::write_file_creating_parents(&git.head(), b"ref: refs/heads/main\n")?;
+    files::create_directory_and_parents(&git.loose_refs())
+}
+
+/// Fails unless `generation` contains every operation head `expected` names.
+fn require_operation_heads(generation: &AbsPath, expected: &Expectation) -> Result<()> {
     let jj_state = JjDirectory::in_checkout(generation);
     for operation in &expected.operation_heads {
         if !jj_state.operation(operation)?.as_path().exists() {
@@ -67,7 +129,13 @@ pub fn generation(generation: &AbsPath, expected: &Expectation) -> Result<Checke
             )));
         }
     }
-    let object_count = Repo::in_git_directory(GitDirectory::in_checkout(generation).path())
+    Ok(())
+}
+
+/// Walks the objects `expected` names in the object store of `git`, failing if
+/// one of them is missing.
+fn walk_expected_objects(git: &GitDirectory, expected: &Expectation) -> Result<Checked> {
+    let object_count = Repo::in_git_directory(git.path())
         .count_objects_reachable_from(&expected.mutable_heads, &expected.known_present)?;
     Ok(Checked {
         object_count,

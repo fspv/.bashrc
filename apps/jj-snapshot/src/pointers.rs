@@ -15,7 +15,7 @@ use common::files;
 use common::rel_path::RelPath;
 use common::{Error, Result};
 use git::{GitDirectory, Head, Ref, Repo};
-use jj::{JjDirectory, OperationId, Workspace};
+use jj::{JjDirectory, OperationId, Workspace, WorkspaceRoot};
 
 #[derive(Debug, Clone)]
 pub struct Pointers {
@@ -36,6 +36,26 @@ impl Pointers {
             operation_heads: workspace.op_heads()?,
             working_copy_checkout: files::read_file_bytes(&jj_state.working_copy_checkout())?,
         })
+    }
+
+    /// Whether these are exactly the pointers that [`Pointers::write`] left in
+    /// `generation`: the same operation heads, working copy checkout, `HEAD` and
+    /// refs.
+    ///
+    /// # Errors
+    /// Returns [`Error::File`] if a pointer the generation records cannot be read.
+    pub fn are_recorded_in(&self, generation: &AbsPath) -> Result<bool> {
+        let git = GitDirectory::in_checkout(generation);
+        let jj_state = JjDirectory::in_checkout(generation);
+        let recorded_operation_heads =
+            Workspace::at(WorkspaceRoot::from(generation.to_buf())).op_heads()?;
+        let recorded_checkout = files::read_file_bytes(&jj_state.working_copy_checkout())?;
+        let recorded_head = files::read_file_text(&git.head())?;
+        let recorded_refs = files::read_file_text(&git.packed_refs())?;
+        Ok(recorded_operation_heads == self.operation_heads
+            && recorded_checkout == self.working_copy_checkout
+            && recorded_head == self.head.file_contents()
+            && recorded_refs == self.packed_refs()?)
     }
 
     /// Overwrites whatever the content copy left behind, so a generation names

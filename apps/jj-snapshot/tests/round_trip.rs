@@ -9,10 +9,11 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use common::abs_path::{AbsPath, AbsPathBuf};
+use git::GitDirectory;
 use jj::{JjDirectory, Workspace, WorkspaceRoot};
-use jj_snapshot::verify::Verified;
+use jj_snapshot::verify::{self, Expectation, Verified};
 use jj_snapshot::{backup, restore};
-use snapshot_store::{Retention, Store, StoreRoot};
+use snapshot_store::{Generation, Retention, Store, StoreRoot};
 
 struct Fixture {
     root: tempfile::TempDir,
@@ -153,7 +154,16 @@ fn next_second() {
     std::thread::sleep(std::time::Duration::from_millis(1100));
 }
 
-fn back_up(workspace: &Workspace, store: &Store) -> backup::Outcome {
+fn back_up(workspace: &Workspace, store: &Store) -> backup::Published {
+    match run_backup(workspace, store) {
+        backup::Outcome::Published(published) => *published,
+        backup::Outcome::Unchanged(generation) => {
+            panic!("no generation was taken: nothing has changed since {generation}")
+        }
+    }
+}
+
+fn run_backup(workspace: &Workspace, store: &Store) -> backup::Outcome {
     backup::run(&backup::Request {
         workspace,
         store,
@@ -359,10 +369,163 @@ fn losing_an_object_the_last_generation_held_forces_a_full_verification() {
         &orphan[2..]
     ));
     fs::remove_file(loose).unwrap();
+    jj_in(&source, &["describe", "-m", "moved on"]);
     next_second();
     let second = back_up(&source, &store);
 
     assert_eq!(second.manifest.verified, Verified::Fully);
+}
+
+fn loose_object_in(generation: &Generation, object: &str) -> PathBuf {
+    generation
+        .path()
+        .as_path()
+        .join(format!(".git/objects/{}/{}", &object[..2], &object[2..]))
+}
+
+#[test]
+fn verifying_in_the_store_misses_no_commit_that_a_commit_graph_lists() {
+    let fixture = Fixture::new();
+    let source = fixture.clone_repo("source");
+    make_work(&source);
+    jj_in(&source, &["status"]);
+    git(
+        source.root().path().as_path(),
+        &["commit-graph", "write", "--reachable"],
+    );
+    let store = fixture.store();
+    let outcome = back_up(&source, &store);
+    let generation = store.find_generation(outcome.manifest.generation).unwrap();
+    let commit = outcome.manifest.working_copy.commit.to_string();
+    fs::remove_file(loose_object_in(&generation, &commit)).unwrap();
+
+    let refused = verify::generation(
+        generation.path(),
+        &Expectation::covering_everything_ahead_of_trunk(&outcome.manifest),
+    )
+    .unwrap_err()
+    .to_string();
+
+    assert!(refused.contains(&commit), "{refused}");
+}
+
+#[test]
+fn verifying_against_the_source_misses_no_commit_that_a_commit_graph_lists() {
+    let fixture = Fixture::new();
+    let source = fixture.clone_repo("source");
+    make_work(&source);
+    jj_in(&source, &["status"]);
+    git(
+        source.root().path().as_path(),
+        &["commit-graph", "write", "--reachable"],
+    );
+    let store = fixture.store();
+    let outcome = back_up(&source, &store);
+    let generation = store.find_generation(outcome.manifest.generation).unwrap();
+    let commit = outcome.manifest.working_copy.commit.to_string();
+    fs::remove_file(loose_object_in(&generation, &commit)).unwrap();
+
+    let refused = verify::generation_copied_from(
+        generation.path(),
+        &GitDirectory::in_checkout(source.root().path()),
+        &Expectation::covering_everything_ahead_of_trunk(&outcome.manifest),
+    )
+    .unwrap_err()
+    .to_string();
+
+    assert!(refused.contains(&commit), "{refused}");
+}
+
+#[test]
+fn a_generation_with_an_emptied_object_does_not_verify_against_its_source() {
+    let fixture = Fixture::new();
+    let source = fixture.clone_repo("source");
+    make_work(&source);
+    let store = fixture.store();
+    let outcome = back_up(&source, &store);
+    let generation = store.find_generation(outcome.manifest.generation).unwrap();
+    let commit = outcome.manifest.working_copy.commit.to_string();
+    fs::remove_file(loose_object_in(&generation, &commit)).unwrap();
+    fs::write(loose_object_in(&generation, &commit), "").unwrap();
+
+    let refused = verify::generation_copied_from(
+        generation.path(),
+        &GitDirectory::in_checkout(source.root().path()),
+        &Expectation::covering_everything_ahead_of_trunk(&outcome.manifest),
+    )
+    .unwrap_err()
+    .to_string();
+
+    assert!(refused.contains("is empty"), "{refused}");
+}
+
+#[test]
+fn a_repository_whose_objects_are_packed_is_backed_up() {
+    let fixture = Fixture::new();
+    let source = fixture.clone_repo("source");
+    make_work(&source);
+    jj_in(&source, &["status"]);
+    git(source.root().path().as_path(), &["gc"]);
+    let store = fixture.store();
+
+    let outcome = back_up(&source, &store);
+
+    assert!(outcome.manifest.verified_object_count > 0);
+}
+
+#[test]
+fn an_unchanged_repository_is_not_backed_up_again() {
+    let fixture = Fixture::new();
+    let source = fixture.clone_repo("source");
+    make_work(&source);
+    let store = fixture.store();
+    let first = back_up(&source, &store);
+
+    let second = run_backup(&source, &store);
+
+    assert!(
+        matches!(second, backup::Outcome::Unchanged(generation) if generation == first.manifest.generation),
+        "{second:?}"
+    );
+    assert_eq!(store.generations().unwrap().len(), 1);
+}
+
+#[test]
+fn a_change_that_no_pointer_names_is_still_backed_up() {
+    let fixture = Fixture::new();
+    let source = fixture.clone_repo("source");
+    make_work(&source);
+    let store = fixture.store();
+    back_up(&source, &store);
+
+    fs::create_dir_all(file_in(&source, ".git/info")).unwrap();
+    fs::write(file_in(&source, ".git/info/exclude"), "scratch/\n").unwrap();
+    next_second();
+    let second = back_up(&source, &store);
+
+    let generation = store.find_generation(second.manifest.generation).unwrap();
+    assert_eq!(
+        fs::read_to_string(generation.path().as_path().join(".git/info/exclude")).unwrap(),
+        "scratch/\n"
+    );
+}
+
+#[test]
+fn a_change_of_sparse_patterns_is_backed_up() {
+    let fixture = Fixture::new();
+    let source = fixture.clone_repo("source");
+    make_work(&source);
+    let store = fixture.store();
+    back_up(&source, &store);
+
+    jj_in(
+        &source,
+        &["sparse", "set", "--clear", "--add", "uncommitted"],
+    );
+    next_second();
+    back_up(&source, &store);
+
+    assert_eq!(store.generations().unwrap().len(), 2);
 }
 
 #[test]

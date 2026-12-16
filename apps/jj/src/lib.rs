@@ -433,6 +433,13 @@ impl JjDirectory {
     pub fn working_copy_checkout(&self) -> AbsPathBuf {
         self.0.join(rel_path!("working_copy/checkout"))
     }
+
+    /// What jj last saw of the files in the working copy, and its sparse
+    /// patterns. jj rewrites it without recording an operation.
+    #[must_use]
+    pub fn working_copy_tree_state(&self) -> AbsPathBuf {
+        self.0.join(rel_path!("working_copy/tree_state"))
+    }
 }
 
 /// An entry in the operation log.

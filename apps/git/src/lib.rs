@@ -429,6 +429,9 @@ impl Repo {
     /// Walks every object reachable from `heads` but not from `excluded`,
     /// failing if any of them is absent from the object store.
     ///
+    /// The commit graph is left unused: git takes a commit listed there as
+    /// present without looking for the object.
+    ///
     /// # Errors
     /// Returns an error if an object is missing or `git rev-list` fails.
     pub fn count_objects_reachable_from(
@@ -439,7 +442,12 @@ impl Repo {
         if heads.is_empty() {
             return Ok(0);
         }
-        let mut arguments = vec!["rev-list".to_string(), "--objects".to_string()];
+        let mut arguments = vec![
+            "-c".to_string(),
+            "core.commitGraph=false".to_string(),
+            "rev-list".to_string(),
+            "--objects".to_string(),
+        ];
         arguments.extend(heads.iter().map(ObjectId::to_string));
         arguments.push("--not".to_string());
         arguments.extend(excluded.iter().map(ObjectId::to_string));
