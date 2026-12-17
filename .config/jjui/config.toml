@@ -42,7 +42,14 @@ desc = "jj workspace update-stale"
 [[actions]]
 name = "forget-workspace"
 lua = '''
-jj_async("workspace", "forget")
+local names = jj("log", "--no-graph", "-r", context.commit_id(), "-T", 'working_copies.map(|w| w.name()).join(" ")')
+local workspaces = {}
+for name in names:gmatch("%S+") do table.insert(workspaces, name) end
+if #workspaces == 0 then
+  flash({ text = "no workspace at this revision", error = true })
+  return
+end
+jj_async("workspace", "forget", unpack(workspaces))
 revisions.refresh()
 '''
 
@@ -50,7 +57,7 @@ revisions.refresh()
 action = "forget-workspace"
 seq = ["w", "f"]
 scope = "revisions"
-desc = "jj workspace forget (current workspace)"
+desc = "jj workspace forget (workspaces at selected revision)"
 
 [[actions]]
 name = "pr-stack"
